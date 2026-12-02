@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""prrun — run ExtendScript in Adobe Premiere Pro through the premiere-bridge panel.
+
+  prrun eval 'app.version'                 evaluate one expression, print it (as JSON)
+  prrun run SCRIPT.jsx [--no-lib]          run a script body (it should `return` a value), print the result as JSON
+  prrun status                             Premiere running? bridge answering? version and open project
+  prrun launch                             start Premiere (if not running) and wait for the bridge
+  prrun quit                               quit Premiere cleanly (app.quit). Never kill it: a killed Premiere triggers
+                                           AdobeCrashReport, which relaunches Premiere.
+  prrun install                            copy the panel into ~/Library/Application Support/Adobe/CEP/extensions
+  prrun doctor                             sends nothing: is the panel alive, is Premiere stuck on a script (a dialog?)
+
+Scripts get jsx/lib.jsx first (pb.json, pb.importXml, pb.describe, pb.frame...). The panel claims each script by an
+atomic rename and writes the result to the outbox; nothing listens on the network.
+Exit codes: 0 ok, 1 script error (ERR: printed), 2 bridge not answering / timed out (prrun then says why, from the
+panel's liveness files: not loaded, or Premiere took the script and has not returned, usually a modal dialog).
+A timeout is NOT cancellation: a script the panel already claimed keeps running in Premiere and may finish later,
+so the outcome is unknown; check Premiere's state before retrying anything that isn't safe to run twice.
+"""
+import argparse, json, os, shutil, stat, subprocess, sys, time, uuid, glob
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+LIB = REPO / "jsx" / "lib.jsx"
+STATE = Path.home() / ".local" / "state" / "premiere-bridge"
+INBOX, OUTBOX = STATE / "inbox", STATE / "outbox"
+CEP = Path.home() / "Library" / "Application Support" / "Adobe" / "CEP" / "extensions" / "premiere-bridge"
+
+def safe_ancestors(d):
+    """Refuse (exit 1) unless every folder above d, as spelled and as resolved, is owned by root or this user and is not
+    writable by group/other without the sticky bit: otherwise another user could rename it away and swap in their own
+    tree, and every check below would pass on it."""
+    seen = set()
+    for start in {Path(os.path.abspath(d)), Path(os.path.realpath(d))}:
+        for a in start.parents:
+            if a in seen: continue
+            seen.add(a)
+            st = os.lstat(a)
+            if st.st_uid not in (0, os.getuid()): sys.exit(f"refusing: {a} (above {d}) is owned by another user")
+            if not stat.S_ISLNK(st.st_mode) and st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX:
+                sys.exit(f"refusing: {a} (above {d}) is writable by others ({stat.filemode(st.st_mode)})")
+
+def private_dirs():
+    """Create the state dirs 0700 and refuse (exit 1) unless each is a real directory, not a symlink, owned by this user,
+    with no group/other bits and no ACL entries (macOS ACLs can grant access that the mode bits don't show), under
+    folders no one else can replace. An existing directory that fails is never repaired in place: a script planted in
+    it would then be trusted."""
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    safe_ancestors(STATE)
+    for d in (STATE, INBOX, OUTBOX):
+        try: os.mkdir(d, 0o700)
+        except FileExistsError: pass
+        except FileNotFoundError: os.makedirs(d, 0o700, exist_ok=True)
+        st = os.lstat(d)
+        problem = ("is a symlink" if stat.S_ISLNK(st.st_mode) else "is not a directory" if not stat.S_ISDIR(st.st_mode)
+                   else "is not owned by you" if st.st_uid != os.getuid() else None)
+        if problem: sys.exit(f"refusing: {d} {problem}")
+        if st.st_mode & 0o077:   # never repair it silently: whatever is already inside could have been planted
+            sys.exit(f"refusing: {d} is open to group/other (mode {stat.filemode(st.st_mode)}); check its contents, "
+                     f"then chmod 700 it")
+        if sys.platform == "darwin":
+            ls = subprocess.run(["ls", "-lde", str(d)], capture_output=True, text=True).stdout.splitlines()
+            if len(ls) > 1: sys.exit(f"refusing: {d} has ACL entries (chmod -N {d})")
+
+def premiere_app():
+    apps = sorted(glob.glob("/Applications/Adobe Premiere Pro */Adobe Premiere Pro *.app"))
+    if not apps: sys.exit("no Premiere Pro installation under /Applications")
+    return apps[-1]
+
+def running():
+    # the main binary only (helpers such as AdobeIPCBroker carry the app path in their arguments)
+    return any(subprocess.run(["pgrep", "-x", Path(a).stem], capture_output=True).returncode == 0 for a in glob.glob("/Applications/Adobe Premiere Pro */Adobe Premiere Pro *.app"))
+
+def send(body, timeout=60, lib=True, quiet=False):
+    private_dirs()
+    sid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+    code = (LIB.read_text() + "\n" if lib else "") + (
+        "(function(){try{var __r=(function(){\n" + body + "\n})();return 'OK:'+pb.json(__r);}"
+        "catch(e){return 'ERR:'+e+(e.line?' (line '+e.line+')':'');}})()" if lib else body)
+    part = INBOX / (sid + ".jsx.part"); part.write_text(code); os.chmod(part, 0o600); part.rename(INBOX / (sid + ".jsx"))
+    out = OUTBOX / (sid + ".out"); t0 = time.time()
+    while time.time() - t0 < timeout:
+        if out.exists():
+            r = out.read_text(); out.unlink(); return r
+        time.sleep(0.1)
+    try: (INBOX / (sid + ".jsx")).unlink(); claimed = False   # never leave a stale script to run later
+    except FileNotFoundError: claimed = True                    # the panel took it: it may still run
+    if not quiet: print(diagnose(sid, claimed), file=sys.stderr)
+    return None
+
+ALIVE_S = 5   # the panel touches alive-<instance> about once a second while its JavaScript runs
+
+def liveness():
+    """Read the panel's liveness files (see panel/main.js): {instance: {"alive_age": s, "busy": {"id", "age"} or None}}.
+    Only plain files in the private state directory are read; nothing is created, moved or deleted."""
+    now, out = time.time(), {}
+    try: names = os.listdir(STATE)
+    except OSError: return out
+    for n in names:
+        kind, _, inst = n.partition("-")
+        if kind not in ("alive", "busy") or not inst.isalnum(): continue
+        try:
+            st = os.lstat(STATE / n)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > 4096: continue
+            rec = out.setdefault(inst, {"alive_age": None, "busy": None})
+            if kind == "alive": rec["alive_age"] = now - st.st_mtime
+            else:
+                b = json.loads((STATE / n).read_text())
+                rec["busy"] = {"id": str(b["id"]), "age": now - float(b["since"]) / 1000}
+        except (OSError, ValueError, KeyError, TypeError): continue
+    return out
+
+def premiere_uptime():
+    """Seconds since the running Premiere's main process started, or None when it is not running."""
+    for a in glob.glob("/Applications/Adobe Premiere Pro */Adobe Premiere Pro *.app"):
+        pids = subprocess.run(["pgrep", "-x", Path(a).stem], capture_output=True, text=True).stdout.split()
+        for pid in pids:
+            et = subprocess.run(["ps", "-o", "etime=", "-p", pid], capture_output=True, text=True).stdout.strip()
+            days, _, hms = et.rpartition("-")
+            try: parts = [int(x) for x in hms.split(":")]
+            except ValueError: continue
+            while len(parts) < 3: parts.insert(0, 0)
+            return (int(days or 0) * 24 + parts[0]) * 3600 + parts[1] * 60 + parts[2]
+    return None
+
+def diagnose(sid=None, claimed=None):
+    """One paragraph: why the bridge is not answering, from liveness files alone (it sends no script, so a dialog that
+    blocks Premiere cannot block it). sid/claimed describe a script that just timed out. A busy marker counts only
+    while its host can still be running it: it is younger than the running Premiere, or (no Premiere found, as with
+    the tests' stand-in panel) its instance's heartbeat is under 30 s old. Anything else is a leftover of a crash."""
+    inst, up = liveness(), premiere_uptime()
+    alive = {i for i, r in inst.items() if r["alive_age"] is not None and r["alive_age"] < ALIVE_S}
+    def current(r):
+        if not r["busy"]: return False
+        if up is not None: return r["busy"]["age"] <= up + 5
+        return r["alive_age"] is not None and r["alive_age"] < 30
+    busy = sorted(((r["busy"], i in alive) for i, r in inst.items() if current(r)), key=lambda b: -b[0]["age"])
+    dialog = ("Look at Premiere for a modal dialog (Link Media, File Import Failure, Save, an alert) and have a human "
+              "close it; a long export or analysis looks the same. Check Premiere's state before re-sending anything.")
+    if busy:
+        mine = [b for b in busy if b[0]["id"] == sid]
+        b, live = (mine or busy)[0]
+        which = "this script" if mine else "an earlier script" if sid else "a script"
+        if live:
+            msg = (f"Premiere accepted {which} {b['age']:.0f} s ago and has not returned, while the panel is alive: "
+                   f"a modal dialog is the usual cause. {dialog}")
+        else:
+            msg = (f"Premiere accepted {which} {b['age']:.0f} s ago and the panel has stopped refreshing too: a modal "
+                   f"dialog, a long export or a crashed panel. {dialog}")
+        if sid and not mine:
+            msg += (" This script was handed to Premiere as well and will probably run once that one returns: do not "
+                    "re-send it." if claimed else " This script was not run (removed from the inbox).")
+        return msg
+    if alive:
+        if sid and claimed: return ("The panel is alive and took this script, but no result arrived and no script is "
+                                    "running now: the outcome is unknown. Check Premiere's state before re-sending.")
+        return "The panel is alive and idle." + (" It did not pick this script up in time (removed)." if sid else "")
+    if up is None:
+        return "Premiere is not running (prrun launch)." + (
+            " It had picked this script up; whether it ran is unknown." if sid and claimed else "")
+    if inst: return ("The panel's heartbeat is stale and no script is running: the panel stopped, refuses its state "
+                     "folder (its window, Window > Extensions > Premiere Bridge, says why), or Premiere is frozen.")
+    return ("Premiere is running but the panel has never checked in: install it (prrun install), set PlayerDebugMode "
+            "(README) and restart Premiere; or it refuses its state folder (its window says why).")
+
+def report(r):
+    if r is None:
+        print("no answer in time. If the panel had already claimed the script it may still run or finish later: the "
+              "outcome is unknown, so don't blindly retry.", file=sys.stderr); return 2
+    if r.startswith("OK:"):
+        try: print(json.dumps(json.loads(r[3:]), indent=1))
+        except ValueError: print(r[3:])
+        return 0
+    print(r, file=sys.stderr); return 1
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    e = sub.add_parser("eval"); e.add_argument("expr"); e.add_argument("--timeout", type=float, default=30)
+    r = sub.add_parser("run"); r.add_argument("script"); r.add_argument("--no-lib", action="store_true"); r.add_argument("--timeout", type=float, default=600)
+    sub.add_parser("status"); l = sub.add_parser("launch"); l.add_argument("--timeout", type=float, default=240)
+    sub.add_parser("install"); sub.add_parser("doctor"); q = sub.add_parser("quit"); q.add_argument("--timeout", type=float, default=60)
+    a = ap.parse_args()
+    if a.cmd == "eval": return report(send("return (" + a.expr + ");", a.timeout))
+    if a.cmd == "run":
+        body = Path(a.script).read_text()
+        return report(send(body, a.timeout, lib=not a.no_lib))
+    if a.cmd == "doctor":
+        private_dirs()
+        msg = diagnose(); print(msg); return 0 if msg.startswith("The panel is alive and idle") else 2
+    if a.cmd == "status":
+        print("premiere running:", running())
+        if not running(): return 2
+        return report(send("return {version: app.version, project: app.project ? app.project.path : null, "
+                           "active: app.project && app.project.activeSequence ? app.project.activeSequence.name : null};", 10))
+    if a.cmd == "quit":
+        if not running(): print("Premiere is not running"); return 0
+        send("app.quit(); return true;", 20, quiet=True)
+        t0 = time.time()
+        while time.time() - t0 < a.timeout:
+            if not running(): print("Premiere quit"); return 0
+            time.sleep(1)
+        print("Premiere is still running (a dialog may be open)", file=sys.stderr); return 2
+    if a.cmd == "install":
+        if CEP.exists() or CEP.is_symlink(): shutil.rmtree(CEP) if CEP.is_dir() and not CEP.is_symlink() else CEP.unlink()
+        shutil.copytree(REPO / "panel", CEP); print("installed", CEP); return 0
+    if a.cmd == "launch":
+        if not running(): subprocess.run(["open", "-g", "-a", premiere_app()])
+        t0 = time.time()
+        while time.time() - t0 < a.timeout:
+            if running():
+                r = send("return app.version;", 5, quiet=True)
+                if r and r.startswith("OK:"): print("bridge answering, Premiere", json.loads(r[3:])); return 0
+            time.sleep(2)
+        print("Premiere did not answer within", a.timeout, "s.", diagnose(), file=sys.stderr); return 2
+
+if __name__ == "__main__":
+    sys.exit(main())

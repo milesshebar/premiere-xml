@@ -1,0 +1,38 @@
+[
+  {
+    "skills": ["premiere-xml"],
+    "query": "Build me a Premiere timeline with every clip in this folder, one after another, so I can make selects. About a third came off YouTube with yt-dlp.",
+    "files": ["<media folder of mp4/mov/jpg files>"],
+    "expected_behavior": [
+      "Probes and codec-gates every source file with ffprobe or `ppro_gate.py` (scan pass first) before generating any XML, and names AV1-in-mp4, MPEG-4 Part 2, WebM/VP9, Opus audio and 10-bit H.264 as the files that need repair",
+      "Repairs by transcoding to the ORIGINAL filename (libx264 -crf 18 -pix_fmt yuv420p plus AAC) with the untouched originals moved to a z_source/ folder, and rewraps with -c copy only when the inner codecs are already safe",
+      "Uses the probe_tree.py -> ppro_gate.py -> build_stringout.py workflow, and writes xmeml version 4 with <sequence> as the top-level child of <xmeml>, never a <project><bin> wrapper",
+      "pathurls are file://localhost plus a percent-encoded absolute path, and each rate is held as an integer timebase plus an ntsc flag",
+      "Tells the user the XML is validated only by importing it into Premiere, and does not claim it is verified from the XML alone"
+    ]
+  },
+  {
+    "skills": ["premiere-xml"],
+    "query": "I have an interview MP4 and its SRT transcript. Get the transcript into Premiere so I can jump to quotes.",
+    "files": ["interview.mp4", "interview.srt"],
+    "expected_behavior": [
+      "Runs `srt_to_premiere.py interview.mp4 interview.srt --out <xml> --mode markers` (markers is the default path for jumping to quotes), writing the output outside the skill folder",
+      "Explains that FCP7 xmeml has no caption track and offers --mode captions or both for a parallel .srt that Premiere imports separately",
+      "Warns that Premiere does not offset imported captions to a clip's timeline position, so an SRT for a trimmed clip must be pre-offset or the markers path used",
+      "Does not emit <captionitem> or <text-style> elements, which Premiere silently ignores in FCP7 XML",
+      "Ends by telling the user to import the XML with File > Import and check the markers appear at the right times"
+    ]
+  },
+  {
+    "skills": ["premiere-xml"],
+    "query": "Make a multicam XML for a three-camera interview day with four separate WAV ISO recordings. Cameras are 23.976, the recorder clock drifts.",
+    "files": ["<three camera clips>", "<four ISO wav files>"],
+    "expected_behavior": [
+      "Stacks cameras on V1, V2, V3 and audio ISOs on A1 to A4 all starting at frame 0 in a single sequence, and does not use the <multiclip> element",
+      "Ships cameras as video-only clipitems and audio only as standalone mono WAV tracks, with no <link> elements anywhere, because multicam angles must stay unlinked: Create Multi-Camera Source Sequence needs independent angles",
+      "Gives audio-only clipitems the SEQUENCE timebase and ntsc values (not the 30 fps NTSC the probe assigns) with out equal to the file duration, so Premiere does not stripe them out of range",
+      "Requires every angle to share one timebase, ntsc flag and resolution, and uses the lossless WAV ISOs rather than AAC embedded in video",
+      "Measures the recorder drift at two anchors per shoot day and applies a per-day linear correction rather than placing WAVs by raw time of day; tells the user to right-click the sequence and choose Create Multi-Camera Source Sequence after import"
+    ]
+  }
+]
