@@ -12,6 +12,7 @@ same xmeml with a few differences.
 The rules below were learned by importing generated XML into Premiere (26.x, 2025-2026) and watching it fail. Each
 reference file says how its facts were established (measured, observed, claimed, unverified) and on which version;
 `references/premiere-quirks.md` is the lessons log and the table of superseded claims.
+If `LOCAL.md` exists next to this file, read it for site-specific notes.
 
 ## When to use
 
