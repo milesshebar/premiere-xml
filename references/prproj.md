@@ -42,6 +42,35 @@ proxies, transcripts, Motion keyframes). Evidence words as in `structure.md`.
   (smaller than the camera media, in a wide-screen timeline) moved the picture ~1 px horizontally (x scale for
   scaled clips) with no scale change: the nest's half-pixel centring rounds. The flattened version is the true
   centred extraction. Verify a flatten by frame-diffing against the original with a +/-1 px shift allowed.
+- **Hand syncs** (`scripts/hand_sync.py`): where one sequence puts a video item and an audio item from different files
+  together, `offset_s = (a.source_in - a.start) - (v.source_in - v.start)` is where the take sits in the recorder
+  (`ref_t = take_t + offset_s`; the video file is the take, the audio file the ref). It writes `hand` rows to the shared
+  offset table, with the sequence names and total overlap, and reads `.prproj` or xmeml (below).
+  - *Walk:* Sequence > TrackGroups > VideoTrackGroup/AudioTrackGroup > Track (ObjectURef) > ClipTrack > TrackItems >
+    Video/AudioClipTrackItem (`TrackItem/Start`, `End`, disabled flag) > SubClip > Video/AudioClip (`Clip/InPoint`,
+    `PlaybackSpeed`, `PlayBackwards`) > Video/AudioMediaSource > Media (`FilePath`), or Video/AudioSequenceSource >
+    Sequence for a nest. The project is gunzipped and read with `iterparse`, keeping only these object types and
+    clearing each object after it is read, so memory stays bounded on a big project.
+  - *Which Premiere:* these shapes come from this repo's own notes and `prproj_seqlen.py` (projects saved by Premiere
+    2026), not from a freshly saved project. The tags for a muted track (`IsMuted`) and a disabled item (`IsDisabled`)
+    in particular are an assumption. Tested on hand-written fixtures only (synthetic tests only, 2026). Anything that
+    doesn't fit (a missing reference, no `TrackItem/Start`, an unknown source type, a multicam clip on a media source)
+    stops the run with a message; items that are plainly not media (titles) are skipped with a warning.
+  - *Skipped:* muted tracks, disabled items, items not at 100% forward speed, and the audio of multicam items.
+    A nest is flattened through its in/out window (nests inside nests too). A multicam video item is read through its
+    selected angle. Duplicate leaves (an item split per channel) count once.
+  - *Sequences:* with no `--sequence`, every sequence that no other sequence nests; a multicam source sequence is
+    therefore never read on its own. `--sequence NAME` reads that one, nested or not.
+  - *xmeml:* the same formula on `start`/`in`, converted with the NTSC 1001/1000 factor; `pproTicksIn` is the source in
+    when it agrees with `in` to within a frame. Skipped: a disabled clipitem or track, a Time Remap filter, a clipitem
+    whose in/out length differs from its timeline length (speed), and items with `start`/`end` -1. Premiere's FCP XML
+    export SKIPS multicam items, so a sync built on a multicam has to be read from the `.prproj` or flattened first.
+  - *Conflicts:* placements of one pair within `--tolerance` seconds are one placement. Each needs `--min-overlap`
+    seconds of overlap (the union, per sequence) to count. Two or more that disagree give ONE `unsure` row: the table
+    holds one row per (take, ref, basis), so a row each isn't possible. The note lists every candidate with its
+    overlap, and `offset_s` is the longest one only because the table needs a number. A pair that never reaches
+    `--min-overlap` is a `none` row. Not every sync sequence is a sync (a recorder bed laid under picture looks the
+    same): a person confirms, and `audio_sync.py --seed` can add audio confirmation without replacing the number.
 - **Text fonts:** an Essential Graphics text layer's Source Text is an `ArbVideoComponentParam` named `Source Text`
   whose `<StartKeyframeValue Encoding="base64">` blob holds the text and the PostScript font names as plain ASCII
   (e.g. `MyFont-Bold`). Base64-decode every Source Text value and pull printable runs to list
