@@ -31,6 +31,7 @@ skipped. Whether Premiere imports the result and builds a Multi-Camera Source Se
 Audio sync proposes; a person confirms.
 """
 import argparse
+import heapq
 import os
 import subprocess
 import sys
@@ -56,6 +57,14 @@ def _row_class(p):
     if p["status"] != "locked":
         return "unsure"
     return "hand" if "hand" in p["basis"] else "audio"
+
+
+def _dataless(path):
+    """True for a macOS online-only cloud file (SF_DATALESS): probing it would start a download or hang."""
+    try:
+        return bool(getattr(os.stat(path), "st_flags", 0) & 0x40000000)
+    except OSError:
+        return False                                # the probe reports a missing file itself
 
 
 def select_edges(table, include_unsure, tol_s):
@@ -131,17 +140,23 @@ def resolve_positions(files, edges, bad, tol_s):
         if a in inside:
             adj[a].append((b, d, CLASS_ORDER[cls]))
             adj[b].append((a, -d, CLASS_ORDER[cls]))
+    # Place files through the best rows first (hand, then audio, then unsure) across the whole group, not just per
+    # pair: a file reachable through a chain of hand rows is placed by that chain even when an audio row reaches it
+    # first in walk order. Ties break by path, so the result is deterministic.
     pos = {files[0]: Fraction(0)}
     unsure = set()                                  # files whose position came through an unsure row
-    queue = [files[0]]
-    while queue:
-        n = queue.pop(0)
-        for m, d, rank in sorted(adj[n], key=lambda e: (e[2], e[0])):
-            if m not in pos:
-                pos[m] = pos[n] + d
-                if n in unsure or rank == CLASS_ORDER["unsure"]:
-                    unsure.update((n, m))
-                queue.append(m)
+    heap = [(rank, n, m, d) for m, d, rank in adj[files[0]] for n in (files[0],)]
+    heapq.heapify(heap)
+    while heap:
+        rank, n, m, d = heapq.heappop(heap)
+        if m in pos:
+            continue
+        pos[m] = pos[n] + d
+        if n in unsure or rank == CLASS_ORDER["unsure"]:
+            unsure.update((n, m))                   # both ends of an unsure row are only as sure as the row
+        for m2, d2, rank2 in adj[m]:
+            if m2 not in pos:
+                heapq.heappush(heap, (rank2, m, m2, d2))
     tol = Fraction(str(tol_s))
     for (a, b), (d, _, _) in sorted(edges.items()):
         if a in inside and abs((pos[b] - pos[a]) - d) > tol:
@@ -299,6 +314,9 @@ def plan(table, probe, layout="multicam", include_unsure=False, name="Sync stack
             metas = {}
             for f in files:
                 try:
+                    if _dataless(f):
+                        raise GroupError("%s is an online-only cloud file (not downloaded). Download it first, "
+                                         "then run again." % f)
                     metas[f] = probe(f)
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
                     raise GroupError("cannot probe %s: %s" % (f, _why(e)))

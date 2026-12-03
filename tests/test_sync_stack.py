@@ -226,6 +226,19 @@ class Selection(unittest.TestCase):
         self.assertEqual(ss.out_paths("/o/x.xml", 1), ["/o/x.xml"])
 
 
+class GroupRank(unittest.TestCase):
+    def positions(self, rows, include_unsure=False):
+        files = sorted({f for r in rows for f in (r["take"], r["ref"])})
+        edges, bad, _, _ = ss.select_edges(table(*rows), include_unsure, 0.05)
+        return ss.resolve_positions(files, edges, bad, 0.05)
+
+    def test_a_hand_chain_beats_an_audio_row_across_the_group(self):
+        c = "/media/camC.mov"
+        rows = [row(B, A, 0.0, basis=("hand",)), row(c, A, 10.0), row(c, B, 10.045, basis=("hand",))]
+        pos, _ = self.positions(rows)
+        self.assertEqual(float(pos[c]), 10.045)
+
+
 class Marking(unittest.TestCase):
     metas = {A: vid(A), R: wav(R, 30)}
 

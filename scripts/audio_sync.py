@@ -496,6 +496,7 @@ def timecode_seconds(tc, rate):
 def clock_info(path):
     """{"start": seconds since midnight on the file's own clock or None, "kind": "bwf"/"ixml"/"timecode",
     "created": epoch seconds or None}."""
+    _check_local(path)                              # before any header read or ffprobe can start a download
     info = {"start": None, "kind": None, "created": None}
     try:
         riff = read_riff(path)
