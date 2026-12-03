@@ -22,8 +22,6 @@ in three parts:
    `scripts/audio_sync.py` proposes where takes sit on external recordings by audio cross-correlation (no numpy; it says
    `unsure` or `none` rather than guess, and a person confirms; thresholds set from a private validation set of real
    recordings, 2026).
-   `scripts/audio_sync.py` proposes where takes sit on external recordings by audio cross-correlation (no numpy; it
-   says `unsure` or `none` rather than guess, and a person confirms; thresholds set from a private validation set of real recordings, 2026).
    `hand_sync.py` reads an editor's hand syncs out of a `.prproj` or xmeml export into a shared offset table.
 3. **An optional bridge** (`bridge/`): `prrun` runs ExtendScript in a running Premiere through a file inbox, with no
    network listener, so a script can import an XML and read every clip back. See `bridge/README.md`.
