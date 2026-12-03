@@ -191,13 +191,20 @@ What it does:
   moves a 4 minute take by 24 ms end to end, so it comes back `unsure` with the disagreement in the note. Nothing is
   time-stretched.
 - A seed (a table row, matching BWF `time_reference` / iXML timestamps or embedded timecode converted to real seconds,
-  or creation times) only narrows the search to the seed plus or minus `--window`. If the window does not lock, the full
-  search runs and the note says so.
-- Across a run it rejects locks that cannot all be true: two recordings with a known relative offset (a seed row) must
-  agree for one take; one take locked into two recordings from one folder (one recorder, sequential files) more than 1 s
-  apart; two clips from one folder overlapping on one recording. Folders stand in for devices (`--same-device none`
-  turns it off).
-- Refuses online-only cloud files (macOS dataless flag) with a plain note instead of hanging.
+  or creation times) only narrows the search to the seed plus or minus `--window`. Its score and second-peak ratio are
+  still measured over seed plus or minus 5 windows, so a competing peak just outside the window counts against it. If
+  the window does not lock, the full search runs and the note says so. Clock seeds are times of day without a date: a
+  difference over 12 hours is read as the other side of midnight, so a recording that spans midnight needs a table seed.
+- Across a run it rejects locks that cannot all be true. Always on: two recordings with a known relative offset (a
+  `locked` seed row) must agree for one take. Only for files you declare as one device with `--device NAME=GLOB`
+  (repeatable, fnmatch on the full path; `--same-device folder` is an opt-in shorthand that treats each folder as a
+  device): one take locked into two recordings of one device more than 1 s apart (one recorder cannot be in two
+  sequential files), and two clips of one device overlapping on one recording. Nothing is assumed by default, because
+  real shoots put several recorders and cameras in one folder. A take and a recording that are the same file are
+  skipped.
+- Refuses online-only cloud files (macOS dataless flag) with a plain note instead of hanging. Run time grows as takes x
+  recordings x recording length (about 16 s for one 10 minute take on one 60 minute recording); a few recordings are
+  cached in memory.
 
 How it fails:
 

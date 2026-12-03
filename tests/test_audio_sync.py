@@ -259,11 +259,47 @@ class TestFinder(unittest.TestCase):
             n = 30 * FILE_SR
             at_s = round(at * FILE_SR)
             write_wav(sub / name, [array.array("h", [v // 2 for v in self.room[at_s:at_s + n]])])
-        t = A.run([ref], [str(sub / "1.wav"), str(sub / "2.wav")], None, fast())
+        takes = [str(sub / "1.wav"), str(sub / "2.wav")]
+        t = A.run([ref], takes, None, fast(same_device="folder"))
         self.assertEqual([p["status"] for p in t["pairs"]], ["rejected", "rejected"], t["pairs"])
         self.assertIn("one device", t["pairs"][0]["note"])
-        t = A.run([ref], [str(sub / "1.wav"), str(sub / "2.wav")], None, fast(same_device="none"))
+        t = A.run([ref], takes, None, fast(devices=[("camA", "*/camA/*.wav")]))      # declared by glob
+        self.assertEqual([p["status"] for p in t["pairs"]], ["rejected", "rejected"])
+        t = A.run([ref], takes, None, fast())                                        # nothing declared: no guess
         self.assertEqual([p["status"] for p in t["pairs"]], ["locked", "locked"])
+
+    def test_two_recorders_in_one_folder_both_lock_a_clip_by_default(self):
+        sr = FILE_SR
+        lav = self.d / "lavs"
+        lav.mkdir(exist_ok=True)
+        write_wav(lav / "lavA.wav", [self.room[:60 * sr]])
+        write_wav(lav / "lavB.wav", [self.room[5 * sr:65 * sr]])        # started 5 s later
+        at = round(12.5 * sr)
+        clip = array.array("h", [v // 2 for v in self.room[at:at + 30 * sr]])
+        write_wav(self.d / "phone.wav", [clip])
+        refs = [str(lav / "lavA.wav"), str(lav / "lavB.wav")]
+        t = A.run(refs, [str(self.d / "phone.wav")], None, fast())
+        self.assertEqual([p["status"] for p in t["pairs"]], ["locked", "locked"], t["pairs"])
+        self.assertAlmostEqual(t["pairs"][0]["offset_s"], 12.5, delta=0.001)
+        self.assertAlmostEqual(t["pairs"][1]["offset_s"], 7.5, delta=0.001)
+        t = A.run(refs, [str(self.d / "phone.wav")], None, fast(devices=[("lav", "*/lavs/*")]))
+        self.assertEqual([p["status"] for p in t["pairs"]], ["rejected", "rejected"])    # only when declared
+
+    def test_a_file_is_never_matched_against_itself(self):
+        ref = str(self.d / "rec1.wav")
+        self.assertEqual(A.run([ref], [ref], None, fast())["pairs"], [])
+        link = self.d / "rec1_link.wav"
+        if not link.exists():
+            os.symlink(ref, link)
+        self.assertEqual(A.run([ref], [str(link)], None, fast())["pairs"], [])
+
+    def test_seeded_lock_looks_for_a_competing_peak_outside_its_window(self):
+        take, ref = self.paths["plain"], str(self.d / "rec1.wav")
+        seed = {"version": 1, "pairs": [sync_table.new_pair(take, ref, 30.0, "unsure", ["clock"])]}
+        r = A.run([ref], [take], seed, fast(window_s=2.0))["pairs"][0]
+        self.assertEqual(r["status"], "locked", r)
+        self.assertIn("narrowed", r["note"])
+        self.assertLess(r["second_ratio"], 999)         # measured over seed +- 5 windows, not 0 competitors
 
     def test_cli_exit_codes_and_refusals(self):
         out = self.d / "out.json"
@@ -299,7 +335,7 @@ class TestSequentialAndDrift(unittest.TestCase):
         write_wav(self.d / "rec" / "rec2.wav", [rec2])
         write_wav(self.d / "take.wav", [mix([(0, 0.5, event), (0, 1, noise(14, 8, amp=5))], 14 * sr)])
         t = A.run([str(self.d / "rec" / "rec1.wav"), str(self.d / "rec" / "rec2.wav")],
-                  [str(self.d / "take.wav")], None, fast())
+                  [str(self.d / "take.wav")], None, fast(same_device="folder"))
         self.assertEqual([p["status"] for p in t["pairs"]], ["rejected", "rejected"], t["pairs"])
         self.assertIn("sequential", t["pairs"][0]["note"])
 
@@ -323,12 +359,15 @@ class TestRunChecks(unittest.TestCase):
         row = lambda ref, off: sync_table.new_pair("/m/t.mov", ref, off, "locked", ["audio"], note="")
         a, b = row("/m/a.wav", 100.0), row("/m/b.wav", 95.0)
         known = [sync_table.new_pair("/m/b.wav", "/m/a.wav", 5.0, "locked", ["hand"])]    # a_t = b_t + 5
-        A.check_run([a, b], {}, known, same_device="none")
+        A.check_run([a, b], {}, known)
         self.assertEqual((a["status"], b["status"]), ("locked", "locked"))
         a, b = row("/m/a.wav", 100.0), row("/m/b.wav", 90.0)
-        A.check_run([a, b], {}, known, same_device="none")
+        A.check_run([a, b], {}, known)
         self.assertEqual((a["status"], b["status"]), ("rejected", "rejected"))
         self.assertIn("known offset", a["note"])
+        a, b = row("/m/a.wav", 100.0), row("/m/b.wav", 90.0)                    # an unsure seed row is not "known"
+        A.check_run([a, b], {}, [dict(known[0], status="unsure")])
+        self.assertEqual((a["status"], b["status"]), ("locked", "locked"))
 
 
 class TestRefusals(unittest.TestCase):

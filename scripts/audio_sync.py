@@ -12,6 +12,7 @@ rest is the standard library.
 """
 import array
 import decimal
+import fnmatch
 import itertools
 import json
 import math
@@ -54,6 +55,8 @@ COARSE_PROBES = 2          # loudest-first parts of the take tried against the w
 REL_TOL_S = 0.1            # two refs with a known relative offset: a take's two locks must agree within this
 SAME_RECORDER_TOL_S = 1.0  # locks in two refs of one folder further apart than this are "sequential files"
 CLASH_TOL_S = 1.0          # clips of one folder overlapping more than this on one ref conflict
+SEED_WIDE_FACTOR = 5      # a seeded lock's second peak is looked for within seed +- this many windows
+REF_CACHE_ENTRIES = 3      # decoded coarse recordings kept in memory
 SF_DATALESS = 0x40000000   # macOS st_flags: online-only (cloud) file, not on disk
 
 
@@ -445,17 +448,21 @@ def clock_info(path):
 
 def seed_guesses(take, ref, seed_rows):
     """[(offset_s, label)] best first: the seed table's row for this pair, then clocks (timecode / BWF), then
-    creation time. A seed only narrows the search."""
+    creation time. A seed only narrows the search. Clock seeds are times of day without a date: a difference of more
+    than 12 hours is read as the other side of midnight, so a recording spanning midnight needs a table seed."""
     out = []
     for p in seed_rows:
-        if p["take"] == take and p["ref"] == ref and p["status"] in ("locked", "unsure") and p["offset_s"] is not None:
+        if os.path.realpath(p["take"]) == os.path.realpath(take) and os.path.realpath(p["ref"]) == \
+                os.path.realpath(ref) and p["status"] in ("locked", "unsure") and p["offset_s"] is not None:
             out.append((p["offset_s"], "table"))
     try:
         ct, cr = clock_info(take), clock_info(ref)
     except OSError:
         return out
     if ct["start"] is not None and cr["start"] is not None:
-        out.append((ct["start"] - cr["start"], "%s/%s clock" % (ct["kind"], cr["kind"])))
+        d = ct["start"] - cr["start"]
+        d = (d + 43200) % 86400 - 43200      # clocks are times of day: take the nearer side of midnight
+        out.append((d, "%s/%s clock" % (ct["kind"], cr["kind"])))
     if ct["created"] is not None and cr["created"] is not None:
         out.append((ct["created"] - cr["created"], "creation time"))
     return out
@@ -469,7 +476,7 @@ class Opts:
             coarse_sr=COARSE_SR, refine_sr=REFINE_SR, band=BAND, min_score=MIN_SCORE, min_second_ratio=MIN_SECOND_RATIO,
             max_halves_ms=MAX_HALVES_MS, min_ncc=MIN_NCC, chunk_s=CHUNK_S, probe_s=PROBE_S,
             coarse_probe_s=COARSE_PROBE_S, min_overlap_s=MIN_OVERLAP_S, refine_window_s=REFINE_WINDOW_S,
-            window_s=SEED_WINDOW_S, take_channel=None, ref_channel=None, same_device="folder", quiet=False)
+            window_s=SEED_WINDOW_S, take_channel=None, ref_channel=None, same_device="none", devices=(), quiet=False)
         for k in kw:
             if k not in self.__dict__:
                 raise TypeError("unknown option %s" % k)
@@ -579,6 +586,19 @@ def _judge(opt, coarse, off, chunks, overlap, problems):
     return row
 
 
+def _widen(opt, ref_c, probe, sr, guess, m, min_ov):
+    """A seeded search sees only its window, so its score and second peak would be flattering. Look for competing
+    peaks over seed +- SEED_WIDE_FACTOR windows: the same peak takes the wider score and ratio; a better peak
+    elsewhere makes the ratio below 1 (so the lock fails)."""
+    wide = measure(ref_c, probe, sr, guess, SEED_WIDE_FACTOR * opt.window_s, min_ov)
+    if wide["offset_s"] is None:
+        return
+    if abs(wide["offset_s"] - m["offset_s"]) <= EXCLUDE_S:
+        m["score"], m["second_ratio"] = wide["score"], wide["second_ratio"]
+    elif wide["ncc"] > 0:
+        m["second_ratio"] = min(m["second_ratio"], m["ncc"] / wide["ncc"])
+
+
 def _coarse_attempt(opt, ref_c, take_c, tbins, ref_path, ref_ch, take_path, take_ch, guess):
     """One coarse search (guess = seed offset or None for every lag) plus verification of its best peak."""
     sr = opt.coarse_sr
@@ -596,6 +616,8 @@ def _coarse_attempt(opt, ref_c, take_c, tbins, ref_path, ref_ch, take_path, take
         if m["offset_s"] is None:
             continue
         m["probe_start"] = ps
+        if guess is not None:
+            _widen(opt, ref_c, probe, sr, guess + ps, m, min(opt.min_overlap_s, n))
         if best is None or m["score"] > best["score"]:
             best = m
         if m["score"] >= opt.min_score:
@@ -624,6 +646,8 @@ def find_offset(ref_path, take_path, opt, seed_rows=(), cache=None):
     best = None
     for rc, tc in combos[:MAX_CHANNEL_TRIES]:
         if (ref_path, rc) not in cache:
+            while len(cache) >= REF_CACHE_ENTRIES:
+                cache.pop(next(iter(cache)))               # oldest first
             cache[(ref_path, rc)] = decode(ref_path, opt.coarse_sr, rc, band=opt.band)
         ref_c = cache[(ref_path, rc)]
         take_c = decode(take_path, opt.coarse_sr, tc, band=opt.band)
@@ -668,52 +692,64 @@ def _locked(rows):
     return [r for r in rows if r["status"] == "locked"]
 
 
-def check_run(rows, durations, seed_rows, same_device="folder"):
+def _device(path, devices, same_device):
+    """Device name for a file: the first --device NAME=GLOB (fnmatch on the full path) that matches, else the
+    folder when same_device is "folder", else None (nothing is assumed about unnamed files)."""
+    for name, pat in devices:
+        if fnmatch.fnmatchcase(path, pat):
+            return name
+    return "folder:" + os.path.dirname(path) if same_device == "folder" else None
+
+
+def check_run(rows, durations, seed_rows, devices=(), same_device="none"):
     """Physical consistency across a run; rejects locks (in place) that cannot all be true.
-    1. Two refs with a known relative offset (seed table row take=B, ref=A) must agree: a take locked to both must
-       sit at the same place on each.
-    2. One recorder cannot be in two sequential recordings: with --same-device folder, refs in one folder are one
-       recorder, and a take locked into two of them at offsets more than SAME_RECORDER_TOL_S apart is rejected.
-    3. Two clips of one device cannot overlap: takes in one folder that lock onto the same ref overlapping by more
+    1. Two refs with a known relative offset (a locked seed row take=B, ref=A) must agree: a take locked to both
+       must sit at the same place on each.
+    The next two run only for files declared as one device (--device NAME=GLOB, or --same-device folder):
+    2. One recorder cannot be in two sequential recordings: a take locked into two refs of one device at offsets more
+       than SAME_RECORDER_TOL_S apart is rejected.
+    3. Two clips of one device cannot overlap: takes of one device that lock onto the same ref overlapping by more
        than CLASH_TOL_S conflict (both are rejected: a wrong lock is worse than none)."""
     by_take, by_ref = {}, {}
     for r in _locked(rows):
         by_take.setdefault(r["take"], []).append(r)
         by_ref.setdefault(r["ref"], []).append(r)
-    rel = {(p["take"], p["ref"]): p["offset_s"] for p in seed_rows
-           if p["status"] in ("locked", "unsure") and p["offset_s"] is not None}
+    real = os.path.realpath
+    rel = {(real(p["take"]), real(p["ref"])): p["offset_s"] for p in seed_rows
+           if p["status"] == "locked" and p["offset_s"] is not None}
     for rs in by_take.values():
         for x, y in itertools.permutations(rs, 2):
-            r = rel.get((y["ref"], x["ref"]))           # x.ref_t = y.ref_t + r
-            if r is not None and abs(x["offset_s"] - (y["offset_s"] + r)) > REL_TOL_S and x["status"] == "locked" \
-                    and y["status"] == "locked":
+            r = rel.get((real(y["ref"]), real(x["ref"])))       # x.ref_t = y.ref_t + r
+            if r is not None and x["status"] == y["status"] == "locked" \
+                    and abs(x["offset_s"] - (y["offset_s"] + r)) > REL_TOL_S:
                 why = ("disagrees with the known offset between %s and %s by %.3f s"
                        % (os.path.basename(x["ref"]), os.path.basename(y["ref"]),
                           x["offset_s"] - (y["offset_s"] + r)))
                 _reject(x, why)
                 _reject(y, why)
-    if same_device == "folder":
-        for rs in by_take.values():
-            rs = _locked(rs)
-            for x, y in itertools.combinations(rs, 2):
-                if os.path.dirname(x["ref"]) == os.path.dirname(y["ref"]) and \
-                        abs(x["offset_s"] - y["offset_s"]) > SAME_RECORDER_TOL_S:
-                    why = ("locks into both %s and %s, which look like sequential recordings of one recorder "
-                           "(same folder); a take cannot be in both" % (os.path.basename(x["ref"]),
-                                                                       os.path.basename(y["ref"])))
-                    _reject(x, why)
-                    _reject(y, why)
-        for rs in by_ref.values():
-            rs = _locked(rs)
-            for x, y in itertools.combinations(rs, 2):
-                if x["take"] == y["take"] or os.path.dirname(x["take"]) != os.path.dirname(y["take"]):
-                    continue
-                lo = max(x["offset_s"], y["offset_s"])
-                hi = min(x["offset_s"] + durations.get(x["take"], 0), y["offset_s"] + durations.get(y["take"], 0))
-                if hi - lo > CLASH_TOL_S:
-                    for u, v in ((x, y), (y, x)):
-                        _reject(u, "overlaps %s by %.1f s on the recording, but both are clips of one device (same "
-                                   "folder)" % (os.path.basename(v["take"]), hi - lo))
+
+    def dev(path):
+        return _device(path, devices, same_device)
+
+    for rs in by_take.values():
+        for x, y in itertools.combinations(_locked(rs), 2):
+            if dev(x["ref"]) is not None and dev(x["ref"]) == dev(y["ref"]) and \
+                    abs(x["offset_s"] - y["offset_s"]) > SAME_RECORDER_TOL_S:
+                why = ("locks into both %s and %s, declared as one device (%s), which look like sequential "
+                       "recordings; a take cannot be in both" % (os.path.basename(x["ref"]),
+                                                                os.path.basename(y["ref"]), dev(x["ref"])))
+                _reject(x, why)
+                _reject(y, why)
+    for rs in by_ref.values():
+        for x, y in itertools.combinations(_locked(rs), 2):
+            if x["take"] == y["take"] or dev(x["take"]) is None or dev(x["take"]) != dev(y["take"]):
+                continue
+            lo = max(x["offset_s"], y["offset_s"])
+            hi = min(x["offset_s"] + durations.get(x["take"], 0), y["offset_s"] + durations.get(y["take"], 0))
+            if hi - lo > CLASH_TOL_S:
+                for u, v in ((x, y), (y, x)):
+                    _reject(u, "overlaps %s by %.1f s on the recording, but both are clips of one device (%s)"
+                            % (os.path.basename(v["take"]), hi - lo, dev(x["take"])))
     return rows
 
 
@@ -727,6 +763,9 @@ def run(refs, takes, seed=None, opt=None):
     for take in takes:
         for ref in refs:
             k += 1
+            if os.path.realpath(take) == os.path.realpath(ref):
+                _log(opt, "[%d/%d] skipped: %s is both a take and a recording" % (k, len(refs) * len(takes), take))
+                continue
             t0 = time.time()
             try:
                 res = find_offset(ref, take, opt, seed_rows, cache)
@@ -740,7 +779,7 @@ def run(refs, takes, seed=None, opt=None):
             _log(opt, "[%d/%d] %s on %s: %s%s (%.0f s)" % (
                 k, len(refs) * len(takes), os.path.basename(take), os.path.basename(ref), res["status"],
                 "" if res["offset_s"] is None else " %+.3f s" % res["offset_s"], time.time() - t0))
-    check_run(rows, durations, seed_rows, opt.same_device)
+    check_run(rows, durations, seed_rows, opt.devices, opt.same_device)
     return {"version": sync_table.VERSION, "pairs": rows}
 
 
@@ -762,20 +801,29 @@ def main(argv=None):
     ap.add_argument("--band", default="%d:%d" % BAND, help="band-pass LO:HI Hz (default %(default)s)")
     ap.add_argument("--coarse-sr", type=int, default=COARSE_SR, help="search rate in Hz (default %(default)s)")
     ap.add_argument("--refine-sr", type=int, default=REFINE_SR, help="chunk check rate in Hz (default %(default)s)")
-    ap.add_argument("--min-score", type=float, default=MIN_SCORE, help="robust peak score to lock (default %(default)s)")
+    ap.add_argument("--min-score", type=float, default=MIN_SCORE,
+                    help="robust peak score to lock (default %(default)s)")
     ap.add_argument("--min-second-ratio", type=float, default=MIN_SECOND_RATIO,
                     help="best peak over second peak (default %(default)s)")
     ap.add_argument("--max-halves-ms", type=float, default=MAX_HALVES_MS,
                     help="chunk offsets must agree within this (default %(default)s)")
     ap.add_argument("--min-ncc", type=float, default=MIN_NCC, help="normalized correlation floor (default %(default)s)")
-    ap.add_argument("--same-device", choices=("folder", "none"), default="folder",
-                    help="treat files in one folder as one device for the consistency checks (default folder)")
+    ap.add_argument("--device", action="append", default=[], metavar="NAME=GLOB",
+                    help="declare files (fnmatch on the full path) as one device; repeatable. The attractor checks "
+                         "(one recorder cannot be in two sequential files; two clips of one device cannot overlap) "
+                         "run only for declared devices")
+    ap.add_argument("--same-device", choices=("folder", "none"), default="none",
+                    help="shorthand: treat each folder as one device (default none; wrong when several recorders "
+                         "or cameras share a folder)")
     a = ap.parse_args(argv)
     try:
         lo, hi = (float(x) for x in a.band.split(":"))
         chans = [None if c == "auto" else int(c) for c in (a.channel, a.ref_channel)]
+        devices = [tuple(d.split("=", 1)) for d in a.device]
+        if any(len(d) != 2 or not d[0] or not d[1] for d in devices):
+            raise ValueError
     except ValueError:
-        ap.error("--band is LO:HI in Hz; --channel and --ref-channel are auto or a number")
+        ap.error("--band is LO:HI in Hz; --channel and --ref-channel are auto or a number; --device is NAME=GLOB")
     from fcp7_builder import refuse_overwrite
     refuse_overwrite(a.ref + a.take + [a.seed], [a.out])
     try:
@@ -783,7 +831,8 @@ def main(argv=None):
         seed = sync_table.load(a.seed) if a.seed else None
         opt = Opts(coarse_sr=a.coarse_sr, refine_sr=a.refine_sr, band=(lo, hi), min_score=a.min_score,
                    min_second_ratio=a.min_second_ratio, max_halves_ms=a.max_halves_ms, min_ncc=a.min_ncc,
-                   window_s=a.window, take_channel=chans[0], ref_channel=chans[1], same_device=a.same_device)
+                   window_s=a.window, take_channel=chans[0], ref_channel=chans[1], same_device=a.same_device,
+                   devices=devices)
         table = run(a.ref, a.take, seed, opt)
         sync_table.dump(table, a.out)
     except (SyncError, ValueError, OSError) as e:
