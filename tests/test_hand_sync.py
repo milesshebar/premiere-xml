@@ -293,8 +293,10 @@ class HandSyncTests(unittest.TestCase):
         self.assertIn("sequence not named: confirm with --sequence or audio_sync.py --seed", b["note"])
         self.assertAlmostEqual(b["offset_s"], secs(1700), places=6)
         self.assertIn("warning: no --sequence", r.stderr)
-        # rec1.wav sits in three distinct places (0-600, 600-1200, 2000-2400); the duplicate on A4 counts once.
-        self.assertIn("rec1.wav has 3 distinct placement(s)", rows[("/media/camA.mov", "/media/rec1.wav")]["note"])
+        # rec1.wav has four items (0-600 twice, 600-1200, 2000-2400) but two distinct offsets: the first three keep
+        # one shift (a razor-cut recorder), only the 2000-2400 piece is somewhere else.
+        self.assertIn("rec1.wav has 2 distinct placements", rows[("/media/camA.mov", "/media/rec1.wav")]["note"])
+        self.assertIn("rec2.wav has 1 distinct placement in", b["note"])
         named, r2 = self.table(self.prproj, "--sequence", "Main")
         self.assertNotIn("warning: no --sequence", r2.stderr)
         self.assertEqual(named[("/media/camB.mov", "/media/rec2.wav")]["status"], "locked")

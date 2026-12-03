@@ -476,16 +476,26 @@ UNNAMED = "sequence not named: confirm with --sequence or audio_sync.py --seed"
 
 def build_table(sequences, min_overlap, tolerance, named=False):
     """Rows are `locked` only when the sequences were named (named=True); otherwise a qualifying pair is `unsure`."""
-    places = {}   # ref file -> distinct placements of it, across every sequence read
+    # A ref file's distinct placements: its timeline-to-source shift (source in - start), grouped within the tolerance
+    # per sequence, so a recorder razor-cut into many pieces that keep one sync is one placement, not many.
+    shifts = {}
     for name, _, auds in sequences:
         for lf in auds:
-            places.setdefault(lf["file"], set()).add((name, lf["start"], lf["end"], lf["sin"]))
+            shifts.setdefault((lf["file"], name), set()).add(lf["sin"] - lf["start"])
+    places = {}
+    for (f, _), vals in shifts.items():
+        vals, last = sorted(vals), None
+        for v in vals:
+            if last is None or v - last > tolerance * TPS:
+                places[f] = places.get(f, 0) + 1
+                last = v
     rows = []
     for (take, ref), entries in sorted(collect(sequences).items()):
         cl = clusters(entries, tolerance * TPS)
         good = sorted((c for c in cl if c["overlap"] >= min_overlap), key=lambda c: -c["overlap"])
         short = [c for c in cl if c["overlap"] < min_overlap]
-        count = "%s has %d distinct placement(s) in the sequences read" % (os.path.basename(ref), len(places[ref]))
+        count = "%s has %d distinct placement%s in the sequences read" % (
+            os.path.basename(ref), places[ref], "" if places[ref] == 1 else "s")
         if not good:
             best = max(short, key=lambda c: c["overlap"])
             rows.append(sync_table.new_pair(

@@ -63,7 +63,8 @@ proxies, transcripts, Motion keyframes). Evidence words as in `structure.md`.
     bed with that clip). So a row is `locked` only when it comes from sequences you named with `--sequence` (repeatable;
     fnmatch globs such as `"*sync*"`). With no `--sequence` every row is `unsure`, its note says "sequence not named:
     confirm with --sequence or audio_sync.py --seed", and a warning prints. Every note also counts the distinct
-    placements the ref file has across the sequences read: many placements of one file is a bed, not a sync.
+    placements the ref file has across the sequences read, counted by distinct offsets (a recorder razor-cut into
+    pieces that keep one sync is one); many placements of one file is a bed, not a sync.
   - *Sequences:* with no `--sequence`, every sequence that no other sequence nests; a multicam source sequence is
     therefore never read on its own. With `--sequence`, only the named sequences and the nests below them are read
     (an odd unrelated sequence can't stop the run).
