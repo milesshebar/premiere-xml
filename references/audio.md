@@ -266,10 +266,6 @@ How it fails:
   were tested and kept (4 kHz coarse was worse, 30 s probes no better); the 150:3000 Hz band was not varied. Other rooms
   may differ: treat every `locked` as a proposal.
 
-  recorder files), 2026, with no false locks on it. Coarse rate 2 kHz, second-peak ratio 1.5 and probe length 10 s were
-  tested and kept (4 kHz coarse was worse, 30 s probes no better); the 150:3000 Hz band was not varied. Other rooms may
-  differ: treat every `locked` as a proposal.
-
 ### Stacking from an offset table: `scripts/sync_stack.py`
 
 `sync_stack.py sync.json OUT.xml [--layout multicam|full] [--include-unsure] [--name NAME] [--tolerance-ms N]` reads
