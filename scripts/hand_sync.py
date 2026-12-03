@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Read an editor's hand syncs from a Premiere project (.prproj) or an xmeml export into the shared offset table.
 
-Where a sequence puts a video item and an audio item from different files at the same time, the editor has said the two
-files belong together at one offset. For each overlapping pair (sources in ticks, 254016000000 per second):
+Where a sequence puts a video item and an audio item from different files at the same time, the editor has said the
+two files belong together at one offset. For each overlapping pair (sources in ticks, 254016000000 per second):
 
     offset_s = (a.source_in - a.start) - (v.source_in - v.start)        take = the video item's file, ref = the audio's
 
@@ -10,28 +10,42 @@ so ref_t = take_t + offset_s, the table's sign (scripts/sync_table.py). Rows car
 --tolerance seconds are one placement; a pair needs --min-overlap seconds of overlap in total (the union of the
 overlapping stretches, per sequence) to count. A pair whose placements disagree gets ONE row with status `unsure`: its
 note lists every candidate and offset_s holds the longest-overlap one only because the table needs a number. A pair
-with one qualifying placement is `locked`; a pair that never reaches --min-overlap is `none`.
+that never reaches --min-overlap is `none`.
 
-Skipped: muted tracks, disabled items, items not at 100% speed (or playing backwards), items that are not media (titles,
-graphics), audio of multicam items. Nested sequences are flattened through the nest's in/out window; a multicam video
-item is read through its selected angle (.prproj only: Premiere's FCP XML export skips multicam items, so read the
-.prproj or flatten first). With no --sequence, every sequence that no other sequence nests is read.
+Locking: audio sync proposes and a person confirms, and an ordinary edit looks like a sync (a music bed under a long
+video clip). So a row is `locked` only when it comes from sequences you named with --sequence (repeatable, fnmatch
+globs such as "*sync*"); without it every row is `unsure` with a note saying so, and a warning prints. Each note also
+counts how many distinct placements the ref file has across the sequences read (many placements of one recorder file
+is a bed, not a sync). With --sequence only the named sequences and the nests below them are read.
+
+Skipped: muted tracks, disabled items, items not at 100% speed (or playing backwards), items that are not media
+(titles, graphics), audio of multicam items. Video-track visibility (eye or output off) is not read: such a track
+counts as live picture. Nested sequences are flattened through the nest's in/out window; a multicam video item is read
+through its selected angle (.prproj only: Premiere's FCP XML export skips multicam items, so read the .prproj or
+flatten first). Without --sequence, every sequence that no other sequence nests is read. xmeml timeline placement is
+whole frames (only `in` can be exact, through pproTicksIn), so for xmeml --tolerance defaults to one frame of the
+coarsest sequence read.
+
+Exit 0 on success, 1 for a refused output path, 2 for an input that cannot be read (truncated or corrupt gzip, bad
+XML, a shape this reader does not know): the message names the object type and id, and no traceback is printed.
 
 .prproj shapes (Sequence > TrackGroups > VideoTrackGroup/AudioTrackGroup > *ClipTrack > *ClipTrackItem > SubClip >
 *Clip > *MediaSource or *SequenceSource > Media) come from this repo's own prproj notes and prproj_seqlen.py (projects
-saved by the Premiere 26.x line). The reader was written and tested against hand-written fixtures only; it has not been
-checked against a freshly saved project. Where a shape is not what it expects it stops with an error rather than guessing. The project is
-streamed (gunzip + iterparse, only the needed object types kept), never loaded whole.
+saved by the Premiere 26.x line). The reader was written and tested against hand-written fixtures only; it has not
+been checked against a freshly saved project. Where a shape is not what it expects it stops with an error rather than
+guessing. The project is streamed (gunzip + iterparse, only the needed object types kept), never loaded whole.
 
-This reads an editor's work as evidence: not every "sync" sequence is a sync (a recorder bed laid under picture looks the
-same). Audio sync proposes and a person confirms: audio_sync.py --seed can add audio confirmation.
+This reads an editor's work as evidence: not every "sync" sequence is a sync (a recorder bed laid under picture looks
+the same). audio_sync.py --seed can add audio confirmation without replacing the number.
 """
 import argparse
 import bisect
+import fnmatch
 import gzip
 import os
 import sys
 import xml.etree.ElementTree as ET
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sync_table  # noqa: E402
@@ -55,7 +69,8 @@ def _abs(path, base):
 
 
 def place(leaves, s, e, i):
-    """Leaves in a nested sequence's time -> the outer sequence, for a nest item at [s, e) showing nested time from i."""
+    """Leaves in a nested sequence's time -> the outer sequence, for a nest item at [s, e) showing nested time
+    from i."""
     out = []
     for lf in leaves:
         a, b = max(lf["start"], i), min(lf["end"], i + (e - s))
@@ -86,7 +101,16 @@ def _true(el, path):
 
 
 def _record(el):
-    """The few fields we need from one top-level object, as a plain dict (the element is cleared right after)."""
+    """The few fields we need from one top-level object, as a plain dict (the element is cleared right after). An
+    object that does not have them becomes {"tag", "bad"}: it is reported, with its id, only if a sequence we read
+    uses it."""
+    try:
+        return _record_raw(el)
+    except (ShapeError, ValueError, TypeError) as e:
+        return {"tag": el.tag, "bad": str(e)}
+
+
+def _record_raw(el):
     tag = el.tag
     r = {"tag": tag}
     if tag == "Sequence":
@@ -102,7 +126,8 @@ def _record(el):
         start, end = _text(el, ".//TrackItem/Start"), _text(el, ".//TrackItem/End")
         if start is None or end is None:
             raise ShapeError("%s has no TrackItem/Start and End (unknown track item shape)" % tag)
-        r.update(start=int(start), end=int(end), disabled=_true(el, ".//IsDisabled"), subclip=_ref(el.find(".//SubClip")))
+        r.update(start=int(start), end=int(end), disabled=_true(el, ".//IsDisabled"),
+                 subclip=_ref(el.find(".//SubClip")))
     elif tag == "SubClip":
         r["clip"] = _ref(el.find("Clip"))
     elif tag in ("VideoClip", "AudioClip"):
@@ -159,6 +184,8 @@ class Project:
         r = self.o.get(oid)
         if r is None:
             raise ShapeError("%s %s: no such object kept (it is %s)" % (what, oid, self.other.get(oid, "absent")))
+        if "bad" in r:
+            raise ShapeError("%s %s (%s): %s" % (what, oid, r["tag"], r["bad"]))
         if want and r["tag"] not in want:
             raise ShapeError("%s %s is a %s, expected %s" % (what, oid, r["tag"], "/".join(want)))
         return r
@@ -182,7 +209,8 @@ class Project:
         tracks = self.tracks(seq, kind)
         if angle is not None:
             if not 0 <= angle < len(tracks):
-                raise ShapeError("multicam angle %d but sequence %r has %d video tracks" % (angle, seq["name"], len(tracks)))
+                raise ShapeError("multicam angle %d but sequence %r has %d video tracks"
+                                 % (angle, seq["name"], len(tracks)))
             tracks = [tracks[angle]]
         leaves = []
         for trk in tracks:
@@ -233,30 +261,38 @@ class Project:
         return place(inner, s, e, clip["inp"])
 
     def roots(self):
+        """Sequences no other sequence nests (a nest or a multicam source is read through the sequence that uses it)."""
         nested = set()
-        for sid, seq in self.o.items():
-            if seq["tag"] != "Sequence":
-                continue
+        seqs = [(sid, self.get(sid, "sequence")) for sid, s in self.o.items() if s["tag"] == "Sequence"]
+        for sid, seq in seqs:
             for kind in ("v", "a"):
                 for trk in self.tracks(seq, kind):
                     for iid in trk["items"]:
                         it = self.o.get(iid)
-                        c = it and self.o.get(self.o.get(it["subclip"], {}).get("clip"))
-                        s = c and self.o.get(c["source"])
-                        if s and s["tag"].endswith("SequenceSource"):
-                            nested.add(s["sequence"])
-        return [(sid, s["name"] or sid) for sid, s in self.o.items() if s["tag"] == "Sequence" and sid not in nested]
+                        sc = it and self.o.get(it.get("subclip"))
+                        c = sc and self.o.get(sc.get("clip"))
+                        src = c and self.o.get(c.get("source"))
+                        if src and src["tag"].endswith("SequenceSource"):
+                            nested.add(src.get("sequence"))
+        return [(sid, seq["name"] or sid) for sid, seq in seqs if sid not in nested]
+
+    def named(self, patterns):
+        """Sequences whose name matches any of the fnmatch patterns (each must match at least one)."""
+        out = []
+        for pat in patterns:
+            hit = [(sid, s["name"]) for sid, s in self.o.items()
+                   if s["tag"] == "Sequence" and s.get("name") and fnmatch.fnmatchcase(s["name"], pat)]
+            if not hit:
+                raise ShapeError("no sequence matches %r" % pat)
+            out.extend(h for h in hit if h not in out)
+        return out
 
 
 def prproj_sequences(path, only, warns):
     objs, other = load_prproj(path)
     pr = Project(objs, other, os.path.dirname(os.path.abspath(path)), warns)
-    roots = pr.roots()
-    if only:
-        roots = [(i, s["name"]) for i, s in objs.items() if s["tag"] == "Sequence" and s["name"] == only]
-        if not roots:
-            raise ShapeError("no sequence named %r" % only)
-    return [(name, pr.flatten(sid, "v"), pr.flatten(sid, "a")) for sid, name in roots]
+    roots = pr.named(only) if only else pr.roots()
+    return [(name, pr.flatten(sid, "v"), pr.flatten(sid, "a")) for sid, name in roots], 0
 
 
 # ---------------------------------------------------------------- xmeml
@@ -281,6 +317,7 @@ def _frame(tb, ntsc):
 class Xmeml:
     def __init__(self, root, warns):
         self.warns = warns
+        self.frame = 0   # the coarsest frame (ticks) of any sequence read
         self.files, self.seqs = {}, {}
         for f in root.iter("file"):
             if f.get("id") and _x(f, "pathurl"):
@@ -315,6 +352,7 @@ class Xmeml:
 
     def flatten(self, seq, kind, stack=()):
         tb, ntsc = _rate(seq)
+        self.frame = max(self.frame, _frame(tb, ntsc))
         where = _x(seq, "name", seq.get("id"))
         if seq.get("id") in stack:
             raise ShapeError("sequence nests itself (%s)" % seq.get("id"))
@@ -343,7 +381,8 @@ class Xmeml:
         s, e = (frames_to_ppro_ticks(st, tb, ntsc), frames_to_ppro_ticks(en, tb, ntsc))
         sin = frames_to_ppro_ticks(i, ctb, cntsc)
         if abs((e - s) - (frames_to_ppro_ticks(o, ctb, cntsc) - sin)) > _frame(tb, ntsc):
-            _warn(self.warns, "skipped an item in %r whose in/out length differs from its timeline length (speed)" % where)
+            _warn(self.warns, "skipped an item in %r whose in/out length differs from its timeline length (speed)"
+                  % where)
             return []
         pt = _x(ci, "pproTicksIn")
         if pt is not None and abs(int(pt) - sin) <= _frame(ctb, cntsc):
@@ -366,12 +405,17 @@ class Xmeml:
 
 def xmeml_sequences(path, only, warns):
     x = Xmeml(ET.parse(path).getroot(), warns)
-    seqs = x.roots()
     if only:
-        seqs = [s for s in x.top if _x(s, "name") == only] or [s for s in x.seqs.values() if _x(s, "name") == only]
-        if not seqs:
-            raise ShapeError("no sequence named %r" % only)
-    return [(_x(s, "name", s.get("id")), x.flatten(s, "v"), x.flatten(s, "a")) for s in seqs]
+        seqs = []
+        for pat in only:
+            hit = [q for q in x.top + list(x.seqs.values()) if fnmatch.fnmatchcase(_x(q, "name", ""), pat)]
+            if not hit:
+                raise ShapeError("no sequence matches %r" % pat)
+            seqs.extend(q for q in hit if q not in seqs)
+    else:
+        seqs = x.roots()
+    out = [(_x(q, "name", q.get("id")), x.flatten(q, "v"), x.flatten(q, "a")) for q in seqs]
+    return out, x.frame
 
 
 # ---------------------------------------------------------------- offsets -> table
@@ -427,24 +471,38 @@ def _fmt(c):
     return "%+.3f s (%.1f s overlap; %s)" % (c["offset"], c["overlap"], ", ".join(c["seqs"]))
 
 
-def build_table(sequences, min_overlap, tolerance):
+UNNAMED = "sequence not named: confirm with --sequence or audio_sync.py --seed"
+
+
+def build_table(sequences, min_overlap, tolerance, named=False):
+    """Rows are `locked` only when the sequences were named (named=True); otherwise a qualifying pair is `unsure`."""
+    places = {}   # ref file -> distinct placements of it, across every sequence read
+    for name, _, auds in sequences:
+        for lf in auds:
+            places.setdefault(lf["file"], set()).add((name, lf["start"], lf["end"], lf["sin"]))
     rows = []
     for (take, ref), entries in sorted(collect(sequences).items()):
         cl = clusters(entries, tolerance * TPS)
         good = sorted((c for c in cl if c["overlap"] >= min_overlap), key=lambda c: -c["overlap"])
         short = [c for c in cl if c["overlap"] < min_overlap]
+        count = "%s has %d distinct placement(s) in the sequences read" % (os.path.basename(ref), len(places[ref]))
         if not good:
             best = max(short, key=lambda c: c["overlap"])
-            rows.append(sync_table.new_pair(take, ref, None, "none", ["hand"], overlap_s=round(best["overlap"], 3),
-                        note="hand sync under --min-overlap %g s: %s" % (min_overlap, "; ".join(_fmt(c) for c in short))))
+            rows.append(sync_table.new_pair(
+                take, ref, None, "none", ["hand"], overlap_s=round(best["overlap"], 3),
+                note="hand sync under --min-overlap %g s: %s. %s"
+                % (min_overlap, "; ".join(_fmt(c) for c in short), count)))
             continue
         top = good[0]
         note = "sequences: " + ", ".join(top["seqs"])
-        status = "locked"
+        status = "locked" if named else "unsure"
         if len(good) > 1:
             status = "unsure"
             note = ("conflicting placements, not chosen: " + "; ".join(_fmt(c) for c in good) +
                     ". offset_s is the longest-overlap candidate, listed only because the table needs a number")
+        elif not named:
+            note += ". " + UNNAMED
+        note += ". " + count
         if short:
             note += ". under --min-overlap, ignored: " + "; ".join(_fmt(c) for c in short)
         rows.append(sync_table.new_pair(take, ref, round(top["offset"], 6), status, ["hand"],
@@ -468,27 +526,49 @@ def sniff(path):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("project", help=".prproj (preferred) or an xmeml export; read only")
-    ap.add_argument("--sequence", help="read only the sequence with this exact name (default: every sequence not nested)")
+    ap.add_argument("--sequence", action="append", metavar="NAME",
+                    help="read only sequences with this name (fnmatch globs like '*sync*' work; repeatable). Only rows "
+                         "from named sequences can be `locked`; without it every row is `unsure`")
     ap.add_argument("--out", required=True, help="offset table JSON to write (never one of the inputs)")
     ap.add_argument("--min-overlap", type=float, default=8.0, help="seconds of overlap a placement needs (default 8)")
-    ap.add_argument("--tolerance", type=float, default=0.01, help="seconds within which offsets are one placement")
+    ap.add_argument("--tolerance", type=float, default=None,
+                    help="seconds within which offsets are one placement (default 0.01; for xmeml, one frame of the "
+                         "coarsest sequence read, since timeline placement there is whole frames)")
     a = ap.parse_args(argv)
     refuse_overwrite([a.project], [a.out])
     warns = []
     try:
         kind = sniff(a.project)
-        seqs = (prproj_sequences if kind == "prproj" else xmeml_sequences)(a.project, a.sequence, warns)
-        table = build_table(seqs, a.min_overlap, a.tolerance)
+        seqs, frame = (prproj_sequences if kind == "prproj" else xmeml_sequences)(a.project, a.sequence, warns)
+    except (EOFError, zlib.error) as e:
+        print("error: %s is truncated or corrupt (%s)" % (a.project, e or type(e).__name__), file=sys.stderr)
+        return 2
+    except ET.ParseError as e:
+        print("error: %s is not readable XML (%s)" % (a.project, e), file=sys.stderr)
+        return 2
+    except OSError as e:
+        print("error: cannot read %s (%s)" % (a.project, e), file=sys.stderr)
+        return 2
+    except (ShapeError, ValueError, KeyError, TypeError, AttributeError, IndexError) as e:
+        print("error: %s" % (e if isinstance(e, ShapeError) else "unexpected project shape (%s: %s)" % (
+            type(e).__name__, e)), file=sys.stderr)
+        return 2
+    tol = a.tolerance if a.tolerance is not None else max(0.01, frame / TPS)
+    try:
+        table = build_table(seqs, a.min_overlap, tol, named=bool(a.sequence))
         sync_table.dump(table, a.out)
-    except (ShapeError, ET.ParseError, OSError, ValueError) as e:
+    except (ValueError, OSError) as e:
         print("error: %s" % e, file=sys.stderr)
         return 1
+    if not a.sequence:
+        print("warning: no --sequence given, so no row is `locked`: an ordinary edit (a music bed under a long clip) "
+              "looks like a sync. Name the sync sequences with --sequence to lock their rows.", file=sys.stderr)
     for w in warns:
         print("warning: " + w, file=sys.stderr)
     rows = table["pairs"]
-    print("%d pair(s): %s; sequences read: %s" % (len(rows), ", ".join(
-        "%s %d" % (s, sum(r["status"] == s for r in rows)) for s in sync_table.STATUSES),
-        ", ".join(n for n, _, _ in seqs) or "none"))
+    print("%d pair(s): %s; sequences read: %s; tolerance %.4g s" % (len(rows), ", ".join(
+        "%s %d" % (st, sum(r["status"] == st for r in rows)) for st in sync_table.STATUSES),
+        ", ".join(n for n, _, _ in seqs) or "none", tol))
     return 0
 
 

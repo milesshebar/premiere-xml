@@ -59,10 +59,23 @@ proxies, transcripts, Motion keyframes). Evidence words as in `structure.md`.
   - *Skipped:* muted tracks, disabled items, items not at 100% forward speed, and the audio of multicam items.
     A nest is flattened through its in/out window (nests inside nests too). A multicam video item is read through its
     selected angle. Duplicate leaves (an item split per channel) count once.
+  - *Locking, the main caveat:* an ordinary edit looks like a sync (a music bed under a long video clip pairs the
+    bed with that clip). So a row is `locked` only when it comes from sequences you named with `--sequence` (repeatable;
+    fnmatch globs such as `"*sync*"`). With no `--sequence` every row is `unsure`, its note says "sequence not named:
+    confirm with --sequence or audio_sync.py --seed", and a warning prints. Every note also counts the distinct
+    placements the ref file has across the sequences read: many placements of one file is a bed, not a sync.
   - *Sequences:* with no `--sequence`, every sequence that no other sequence nests; a multicam source sequence is
-    therefore never read on its own. `--sequence NAME` reads that one, nested or not.
+    therefore never read on its own. With `--sequence`, only the named sequences and the nests below them are read
+    (an odd unrelated sequence can't stop the run).
+  - *Video-track visibility* (eye or output off) is not read: such a track counts as live picture. Only muted tracks
+    and disabled items are skipped.
+  - *Failing:* a truncated or corrupt gzip, unreadable XML, or an object missing something the reader needs ends with
+    a one-line error naming the object type and id, exit 2, never a traceback. An object that is odd but not used by
+    a sequence being read is ignored.
   - *xmeml:* the same formula on `start`/`in`, converted with the NTSC 1001/1000 factor; `pproTicksIn` is the source in
-    when it agrees with `in` to within a frame. Skipped: a disabled clipitem or track, a Time Remap filter, a clipitem
+    when it agrees with `in` to within a frame. Timeline placement (`start`/`end`) is whole frames, so only the source
+    in can be exact: two exports of the same sync can differ by up to a frame. `--tolerance` therefore defaults to one
+    frame of the coarsest sequence read for xmeml (0.01 s for a `.prproj`); a smaller value can split one sync in two. Skipped: a disabled clipitem or track, a Time Remap filter, a clipitem
     whose in/out length differs from its timeline length (speed), and items with `start`/`end` -1. Premiere's FCP XML
     export SKIPS multicam items, so a sync built on a multicam has to be read from the `.prproj` or flattened first.
   - *Conflicts:* placements of one pair within `--tolerance` seconds are one placement. Each needs `--min-overlap`

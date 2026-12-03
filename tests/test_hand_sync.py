@@ -42,8 +42,11 @@ class Prproj:
             src = self.add(V + "MediaSource", '<MediaSource><Media ObjectURef="%s"/></MediaSource>' % self.media[file])
         else:
             src = self.add(V + "SequenceSource", '<SequenceSource><Sequence ObjectURef="%s"/></SequenceSource>' % seq)
-        mc = "" if multicam is None else "<IsMulticam>true</IsMulticam><SelectedTrackIndex>%d</SelectedTrackIndex>" % multicam
-        clip = self.add(V + "Clip", '<Clip Version="18"><Source ObjectRef="%s"/><InPoint>%d</InPoint><OutPoint>0</OutPoint>'
+        mc = ""
+        if multicam is not None:
+            mc = "<IsMulticam>true</IsMulticam><SelectedTrackIndex>%d</SelectedTrackIndex>" % multicam
+        clip = self.add(V + "Clip", '<Clip Version="18"><Source ObjectRef="%s"/><InPoint>%d</InPoint>'
+                        "<OutPoint>0</OutPoint>"
                         "<PlaybackSpeed>%s</PlaybackSpeed><PlayBackwards>false</PlayBackwards>%s</Clip>"
                         % (src, inp * F, speed, mc), uid=True)
         sub = self.add("SubClip", '<Clip ObjectRef="%s"/><Name>x</Name>' % clip, uid=True)
@@ -103,7 +106,8 @@ def make_multicam(path):
     p.write(path)
 
 
-CLIPITEM = ('<clipitem id="c%d"><name>x</name><enabled>%s</enabled><start>%d</start><end>%d</end><in>%d</in><out>%d</out>'
+CLIPITEM = ('<clipitem id="c%d"><name>x</name><enabled>%s</enabled><start>%d</start><end>%d</end><in>%d</in>'
+            "<out>%d</out>"
             "<pproTicksIn>%d</pproTicksIn><rate><timebase>30</timebase><ntsc>TRUE</ntsc></rate>%s</clipitem>")
 RATE = "<rate><timebase>30</timebase><ntsc>TRUE</ntsc></rate>"
 
@@ -117,7 +121,8 @@ class Xmeml:
         if fid in self.files:
             return '<file id="%s"/>' % fid
         self.files.add(fid)
-        return '<file id="%s"><name>%s</name><pathurl>file://localhost%s</pathurl></file>' % (fid, os.path.basename(path), path)
+        return ('<file id="%s"><name>%s</name><pathurl>file://localhost%s</pathurl></file>'
+                % (fid, os.path.basename(path), path))
 
     def item(self, start, end, inp, path=None, nest=None, length=None, enabled=True):
         self.n += 1
@@ -157,7 +162,8 @@ def make_xmeml(path):
 
 
 def run(*args):
-    return subprocess.run([sys.executable, str(SCRIPTS / "hand_sync.py"), *map(str, args)], capture_output=True, text=True)
+    cmd = [sys.executable, str(SCRIPTS / "hand_sync.py"), *map(str, args)]
+    return subprocess.run(cmd, capture_output=True, text=True)
 
 
 class HandSyncTests(unittest.TestCase):
@@ -182,7 +188,8 @@ class HandSyncTests(unittest.TestCase):
         locked = rows[("/media/camB.mov", "/media/rec2.wav")]
         self.assertEqual(locked["status"], "locked")
         self.assertEqual(locked["basis"], ["hand"])
-        self.assertAlmostEqual(locked["offset_s"], secs(1700), places=6)   # rec2 in 2000, camB in 300, nest window shifts both
+        # rec2 in 2000, camB in 300; the nest window shifts both alike
+        self.assertAlmostEqual(locked["offset_s"], secs(1700), places=6)
         self.assertAlmostEqual(locked["overlap_s"], 600 * SEC, places=3)
         self.assertIn("Main", locked["note"])
         self.assertIsNone(locked["score"])
@@ -196,31 +203,32 @@ class HandSyncTests(unittest.TestCase):
         self.assertEqual((short["status"], short["offset_s"]), ("none", None))
 
     def test_prproj(self):
-        rows, r = self.table(self.prproj)
+        rows, r = self.table(self.prproj, "--sequence", "Main")
         self.check(rows)
         self.assertIn("Main", r.stdout)
         self.assertNotIn("Inner", r.stdout)   # nested, so not a root
 
     def test_xmeml_matches_prproj(self):
-        a, _ = self.table(self.prproj)
-        b, _ = self.table(self.xml)
+        a, _ = self.table(self.prproj, "--sequence", "Main")
+        b, _ = self.table(self.xml, "--sequence", "Main")
         self.check(b)
         self.assertEqual(a, b)
 
     def test_sign_worked_example(self):
         # camA time 0 is source 100; rec1 at timeline 0 is source 1000. Timeline 0 is camA t=100 fr and rec1 t=1000 fr,
         # so the take's first sample (camA t=0) falls at timeline -100, which is rec1 t=900: ref_t = take_t + 900 fr.
-        rows, _ = self.table(self.prproj, "--min-overlap", "30")
+        rows, _ = self.table(self.prproj, "--sequence", "Main", "--min-overlap", "30")
         # at --min-overlap 30 s nothing qualifies; the 20 s placement is reported as a short one, with its offset
         row = rows[("/media/camA.mov", "/media/rec1.wav")]
         self.assertEqual(row["status"], "none")
         self.assertIn("%+.3f s" % secs(900), row["note"])
-        rows, _ = self.table(self.prproj)
+        rows, _ = self.table(self.prproj, "--sequence", "Main")
         take_t = 3.0
         self.assertAlmostEqual(take_t + rows[("/media/camA.mov", "/media/rec1.wav")]["offset_s"], 3.0 + 30.03, places=6)
 
     def test_tolerance_merges_placements(self):
-        rows, _ = self.table(self.prproj, "--tolerance", "200")   # 143 s apart is now one placement
+        # 143 s apart is now one placement
+        rows, _ = self.table(self.prproj, "--sequence", "Main", "--tolerance", "200")
         row = rows[("/media/camA.mov", "/media/rec1.wav")]
         self.assertEqual(row["status"], "locked")
         self.assertAlmostEqual(row["overlap_s"], 1000 * SEC, places=3)
@@ -229,8 +237,8 @@ class HandSyncTests(unittest.TestCase):
         rows, _ = self.table(self.prproj, "--sequence", "Inner")
         self.assertEqual(list(rows), [("/media/camB.mov", "/media/rec2.wav")])
         r = run(self.prproj, "--out", self.d / "o.json", "--sequence", "Nope")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("no sequence named", r.stderr)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no sequence matches", r.stderr)
 
     def test_multicam_reads_selected_angle(self):
         mc = self.d / "mc.prproj"
@@ -239,16 +247,72 @@ class HandSyncTests(unittest.TestCase):
         self.assertEqual(list(rows), [("/media/camY.mov", "/media/rec9.wav")])
         self.assertAlmostEqual(rows[("/media/camY.mov", "/media/rec9.wav")]["offset_s"], secs(4000 - 480), places=6)
 
-    def test_unknown_shape_fails_loudly(self):
-        bad = self.d / "bad.prproj"
-        with gzip.open(bad, "wb") as f:
-            f.write(b'<PremiereData><VideoClipTrackItem ObjectID="1"><Oops/></VideoClipTrackItem></PremiereData>')
-        r = run(bad, "--out", self.d / "o.json")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("unknown track item shape", r.stderr)
+    def odd_project(self):
+        """The Main project plus a sequence "Odd" whose one track item has no TrackItem/Start."""
+        xml = gzip.decompress(self.prproj.read_bytes()).decode()
+        odd = ('<VideoClipTrackItem ObjectID="9001"><ClipTrackItem><SubClip ObjectRef="1"/></ClipTrackItem>'
+               '</VideoClipTrackItem><VideoClipTrack ObjectUID="t9"><ClipTrack><ClipItems><TrackItems>'
+               '<TrackItem Index="0" ObjectRef="9001"/></TrackItems></ClipItems></ClipTrack></VideoClipTrack>'
+               '<VideoTrackGroup ObjectID="9002"><TrackGroup><Tracks><Track Index="0" ObjectURef="t9"/></Tracks>'
+               '</TrackGroup></VideoTrackGroup><Sequence ObjectUID="s9"><Name>Odd</Name><TrackGroups><TrackGroup>'
+               '<First>0</First><Second ObjectRef="9002"/></TrackGroup></TrackGroups></Sequence>')
+        path = self.d / "odd.prproj"
+        path.write_bytes(gzip.compress(xml.replace("</PremiereData>", odd + "</PremiereData>").encode()))
+        return path
+
+    def test_unknown_shape_fails_loudly_with_type_and_id(self):
+        r = run(self.odd_project(), "--out", self.d / "o.json")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("VideoClipTrackItem", r.stderr)
+        self.assertIn("9001", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
         junk = self.d / "junk.xml"
         junk.write_text("<hello/>")
-        self.assertEqual(run(junk, "--out", self.d / "o.json").returncode, 1)
+        r = run(junk, "--out", self.d / "o.json")
+        self.assertEqual(r.returncode, 2)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_named_sequence_ignores_unrelated_odd_sequence(self):
+        rows, _ = self.table(self.odd_project(), "--sequence", "Main")
+        self.check(rows)
+
+    def test_truncated_gzip_is_a_plain_error(self):
+        cut = self.d / "cut.prproj"
+        cut.write_bytes(self.prproj.read_bytes()[:-40])
+        r = run(cut, "--out", self.d / "o.json", "--sequence", "Main")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("error:", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertFalse((self.d / "o.json").exists())
+
+    def test_unnamed_rows_are_never_locked(self):
+        rows, r = self.table(self.prproj)
+        self.assertEqual({row["status"] for row in rows.values()}, {"unsure", "none"})
+        b = rows[("/media/camB.mov", "/media/rec2.wav")]
+        self.assertEqual(b["status"], "unsure")
+        self.assertIn("sequence not named: confirm with --sequence or audio_sync.py --seed", b["note"])
+        self.assertAlmostEqual(b["offset_s"], secs(1700), places=6)
+        self.assertIn("warning: no --sequence", r.stderr)
+        # rec1.wav sits in three distinct places (0-600, 600-1200, 2000-2400); the duplicate on A4 counts once.
+        self.assertIn("rec1.wav has 3 distinct placement(s)", rows[("/media/camA.mov", "/media/rec1.wav")]["note"])
+        named, r2 = self.table(self.prproj, "--sequence", "Main")
+        self.assertNotIn("warning: no --sequence", r2.stderr)
+        self.assertEqual(named[("/media/camB.mov", "/media/rec2.wav")]["status"], "locked")
+
+    def test_sequence_globs_and_repeats(self):
+        rows, _ = self.table(self.prproj, "--sequence", "Ma*")
+        self.assertEqual(rows[("/media/camB.mov", "/media/rec2.wav")]["status"], "locked")
+        rows, r = self.table(self.prproj, "--sequence", "Main", "--sequence", "Inner")
+        self.assertIn("Main, Inner", r.stdout)
+        self.assertEqual(r.stderr.count("no --sequence"), 0)
+        r = run(self.prproj, "--out", self.d / "o.json", "--sequence", "Main", "--sequence", "Zz*")
+        self.assertEqual(r.returncode, 2)
+
+    def test_xmeml_tolerance_defaults_to_a_frame(self):
+        _, r = self.table(self.xml, "--sequence", "Main")
+        self.assertIn("tolerance 0.03337", r.stdout)   # one frame at 29.97
+        _, r = self.table(self.prproj, "--sequence", "Main")
+        self.assertIn("tolerance 0.01", r.stdout)
 
     def test_refuses_input_as_output_and_leaves_inputs(self):
         before = self.prproj.read_bytes()
@@ -259,7 +323,7 @@ class HandSyncTests(unittest.TestCase):
     def test_plain_gunzipped_project_reads_too(self):
         plain = self.d / "plain.prproj"
         plain.write_bytes(gzip.decompress(self.prproj.read_bytes()))
-        a, _ = self.table(plain)
+        a, _ = self.table(plain, "--sequence", "Main")
         self.check(a)
 
     def test_json_is_valid_table(self):

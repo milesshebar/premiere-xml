@@ -179,8 +179,10 @@ Check:
 - **`prproj_seqlen.py P.prproj NAME`**: sequence length from a saved Premiere project.
 - **`hand_sync.py P.prproj|X.xml --out sync.json [--sequence NAME] [--min-overlap 8] [--tolerance 0.01]`**: an editor's
   hand syncs (picture and sound from different files placed together) as `hand` rows in the shared offset table.
-  Streams the project; flattens nests and multicam angles; a pair with conflicting placements is one `unsure` row listing
-  them; stops on a shape it doesn't know. It proposes; a person confirms (synthetic tests only, 2026).
+  **Rows are `locked` only from sequences you name with `--sequence`** (repeatable, globs like `"*sync*"`); without it
+  every row is `unsure`, because an ordinary edit (a music bed under a long clip) looks like a sync. Streams the project;
+  flattens nests and multicam angles; conflicting placements make one `unsure` row listing them; a shape it doesn't know
+  or a corrupt file is a plain error, exit 2. It proposes; a person confirms (synthetic tests only, 2026).
 - **`resolve_interop_check.py X.xml OUT.json --project NAME`**: import into a scratch Resolve project (empties it), read
   every clip back, optional check render. Needs Resolve running.
 - **`jsx/import_readback.jsx`, `jsx/read_motion.jsx`**: ExtendScript for `prrun` (this repo's `bridge/`, optional):

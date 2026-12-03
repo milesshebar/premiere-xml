@@ -162,7 +162,8 @@ Generic lessons from syncing lavs and recorders to cameras (observed, 2026); the
   Distant wides read 0.1-0.4 s late from sound travel; that isn't a sync error.
 - An editor's own sync sequence is good evidence, and `scripts/hand_sync.py` reads it into the shared offset table as
   `hand` rows (details and failure modes: `prproj.md`, "Hand syncs"). A hand sync is authoritative for picture; audio
-  confirms it. It proposes and a person confirms.
+  confirms it. An ordinary edit (a music bed under a long clip) looks like a sync, so rows are `locked` only from
+  sequences named with `--sequence`; otherwise they are `unsure`. It proposes and a person confirms.
 - For multicam XML, stack every co-rolling angle and every recorder channel on its own track, all at frame 0 offset by
   their syncs; use lossless WAV ISOs, not the AAC in camera files. In Premiere, Create Multi-Camera Source Sequence
   with **Synchronize Point: In Points** so it doesn't re-sync by timecode (claimed, Premiere 2026).
