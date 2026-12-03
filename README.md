@@ -18,7 +18,9 @@ in three parts:
 2. **Python tools** (`scripts/`, standard library only, plus `ffmpeg`/`ffprobe`): a sequence builder, a codec gate, a
    stringout builder, SRT to markers or captions, post-processors (links, speed, gain, a Resolve twin, re-pathing) and
    checkers (structure, comparison against real Premiere exports, bisecting a refused XML, a simulated audio mix, a
-   frame-by-frame comparison against a reference render).
+   frame-by-frame comparison against a reference render), and `sync_stack.py`, which stacks synced angles and recorders
+   from an offset table into sequences (its Premiere import is not yet verified; audio sync proposes and a person
+   confirms).
    `scripts/audio_sync.py` proposes where takes sit on external recordings by audio cross-correlation (no numpy; it says
    `unsure` or `none` rather than guess, and a person confirms; thresholds set from a private validation set of real
    recordings, 2026).

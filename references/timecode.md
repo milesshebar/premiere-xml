@@ -235,3 +235,9 @@ move by the trim's start:
 - Mixed-rate clipitems: sequence rate, real time, `in` rounded up, `out` clamped to the file. Resolve needs a twin.
 - `-1` is "not set"; add the sequence `<timecode>` for displayed positions.
 - Sequence timecode NDF; source DF start timecode kept as DF with its true frame number; BWF vs NDF drifts 3.6 s/h.
+
+## Placing synced files on a timeline
+
+An offset table's `offset_s` is `ref_t = take_t + offset_s`. `sync_stack.py` turns seconds into frames at the sequence
+rate (`seconds * timebase [* 1000/1001 if NTSC]`, exact fractions) and rounds to the nearest frame; the residual is
+at most half a frame and is written in the clip's log note. Details: `audio.md`, "Stacking from an offset table".

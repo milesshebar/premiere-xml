@@ -65,7 +65,7 @@ After Effects `.mogrt` templates.
 |---|---|
 | Writing or parsing XML: element tree, child orders, `<file>` rules, pathurl, stills, markers, nests, reading Premiere exports | `references/structure.md` |
 | Frame rates, NTSC, pproTicks, mixed-rate clipitems, `-1` sentinels, timecode, DF, clock drift, rebasing onto trims | `references/timecode.md` |
-| Audio tracks and channel shapes, levels and the +15 dB cap, fades, links, the summed mix, camera channels, syncing recorders (and `audio_sync.py`) | `references/audio.md` |
+| Audio tracks and channel shapes, levels and the +15 dB cap, fades, links, the summed mix, camera channels, syncing recorders (and `audio_sync.py`), stacking synced angles from an offset table | `references/audio.md` |
 | Reframes (Basic Motion), rotation flags, opacity, HDR tone mapping, constant speed (Time Remap) | `references/motion-speed.md` |
 | Probing and the codec gate, repairs, timecode in transcodes, duplicate names, trimmed packages, frame-check hygiene | `references/media.md` |
 | Premiere refused or mangled an import; checking an XML; importing and reading back by script (`prrun`); after import | `references/import-verify.md` |
@@ -105,6 +105,7 @@ the SRT itself as a captions track (`--mode captions`; Window > Text > Captions 
 - Angles should share timebase/ntsc and size, or multicam creation can refuse (whether Premiere accepts 59.94
   angles stacked with 23.98 ones is untested). A safe generator takes the sequence rate and size from the
   first angle and the duration from the shortest.
+- `scripts/sync_stack.py` writes this stack from an offset table (unverified in Premiere, 2026).
 - Use lossless WAV ISOs, not the AAC inside camera files; stack every co-rolling camera and recorder channel
   (`references/audio.md`, "External recorders and sync").
 
@@ -146,6 +147,10 @@ Build:
   `make_pathurl()` / `premiere_url_path()` / `pathurl_to_path()`; `frames_to_ppro_ticks()`.
 - **`media_probe.py`** (import): `probe(path) -> {path, name, is_still, is_audio_only, duration_seconds,
   duration_frames, timebase, ntsc, width, height, sample_rate, audio_channels, timecode}`.
+- **`sync_stack.py SYNC.json OUT.xml [--layout multicam|full] [--include-unsure] [--name N]`**: stack the angles and
+  recorders of an offset table (`sync_table.py`) into one sequence per overlap group; hand rows beat audio rows, only
+  `locked` rows count, contradictions and open cycles refuse the group. Frame accuracy only. The Premiere import and
+  Multi-Camera Source Sequence are unverified (synthetic tests only, 2026); `references/audio.md`.
 - **`srt_to_premiere.py`**: media + SRT -> XML with cue markers and/or the SRT for a captions track.
 - **`probe_tree.py`** -> **`ppro_gate.py`** -> **`build_stringout.py`**: probe a media tree, gate and repair it, then
   put everything on one stringout timeline grouped by folder (`--path-map`, `--split-on-prefix`, `--order`, `--titles`,
