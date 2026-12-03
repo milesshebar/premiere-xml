@@ -18,9 +18,9 @@ item is read through its selected angle (.prproj only: Premiere's FCP XML export
 .prproj or flatten first). With no --sequence, every sequence that no other sequence nests is read.
 
 .prproj shapes (Sequence > TrackGroups > VideoTrackGroup/AudioTrackGroup > *ClipTrack > *ClipTrackItem > SubClip >
-*Clip > *MediaSource or *SequenceSource > Media) come from this repo's own prproj notes and prproj_seqlen.py (Premiere
-2026 projects). The reader was written and tested against hand-written fixtures only; it has not been checked against a
-freshly saved project. Where a shape is not what it expects it stops with an error rather than guessing. The project is
+*Clip > *MediaSource or *SequenceSource > Media) come from this repo's own prproj notes and prproj_seqlen.py (projects
+saved by the Premiere 26.x line). The reader was written and tested against hand-written fixtures only; it has not been
+checked against a freshly saved project. Where a shape is not what it expects it stops with an error rather than guessing. The project is
 streamed (gunzip + iterparse, only the needed object types kept), never loaded whole.
 
 This reads an editor's work as evidence: not every "sync" sequence is a sync (a recorder bed laid under picture looks the
