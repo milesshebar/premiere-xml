@@ -245,6 +245,11 @@ set to In Points, are unverified.** Audio sync proposes; a person confirms.
 - **Which row wins** for one pair of files: a locked `hand` row, then a locked `audio` row, then `unsure`. A lower row
   that disagrees with the winner by more than the tolerance (default 50 ms) is reported, not used. Two rows of the same
   class that disagree by more than the tolerance are a contradiction and refuse the group.
+  A hand row that wins against an audio row more than the tolerance away is a **CONFLICT**: hand still places the
+  clips (an editor's sync is authoritative for picture), but the report prints a CONFLICT line naming both offsets,
+  the picture clips' log notes carry it, and the exit status is 1 (the XML is still written). A person decides.
+  Clips placed through an `unsure` row (with `--include-unsure`) say "placed from an unsure row" in their log note and
+  in the report.
 - **Groups.** Files are nodes, usable rows are edges; each connected component is one overlap group and one sequence.
   Positions are resolved from one anchor (the first path in sorted order). A cycle that does not close within the
   tolerance refuses the group and names the pair; nothing is averaged. A group with no picture file is refused.

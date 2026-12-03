@@ -99,7 +99,8 @@ class Layouts(unittest.TestCase):
         atracks = root.find("sequence/media/audio").findall("track")
         self.assertEqual(len(atracks), 2 + 2 + 2)              # 2 recorder channels, then 2 per camera
         names = [[ci.findtext("name") for ci in t.findall("clipitem")] for t in atracks]
-        self.assertEqual([n[0] for n in names], ["rec1.wav", "rec1.wav", "camB.mov", "camB.mov", "camA.mov", "camA.mov"])
+        self.assertEqual([n[0] for n in names],
+                         ["rec1.wav", "rec1.wav", "camB.mov", "camB.mov", "camA.mov", "camA.mov"])
         self.assertTrue(all(len(n) == 1 for n in names))
         chans = [t.find("clipitem/sourcetrack/trackindex").text for t in atracks]
         self.assertEqual(chans, ["1", "2"] * 3)
@@ -131,7 +132,8 @@ class Layouts(unittest.TestCase):
     def test_full_layout_negative_offset(self):
         groups, _ = run([row(A, R, -2.0)], {A: vid(A, 10), R: wav(R, 30)}, layout="full")
         root = parse(groups[0]["xml"])
-        start = {ci.findtext("name"): ci.findtext("start") for ci in clipitems(root, "video") + clipitems(root, "audio")}
+        both = clipitems(root, "video") + clipitems(root, "audio")
+        start = {ci.findtext("name"): ci.findtext("start") for ci in both}
         self.assertEqual(start, {"camA.mov": "0", "rec1.wav": "48"})
 
     def test_ntsc_sequence_rate(self):
@@ -194,7 +196,7 @@ class Selection(unittest.TestCase):
         rows = [row(A, R, 3.0, basis=("audio",)), row(A, R, 2.0, basis=("hand",))]
         groups, _ = run(rows, self.metas, layout="full")
         self.assertEqual(int(clipitems(parse(groups[0]["xml"]), "video")[0].findtext("start")), 48)
-        self.assertTrue(any("disagrees" in line for line in groups[0]["report"]))
+        self.assertTrue(any("CONFLICT" in line for line in groups[0]["report"]))
 
     def test_unsure_needs_the_flag(self):
         rows = [row(A, R, 3.0, status="unsure")]
@@ -222,6 +224,58 @@ class Selection(unittest.TestCase):
         self.assertEqual(unplaced, [d])
         self.assertEqual(ss.out_paths("/o/x.xml", 2), ["/o/x-1.xml", "/o/x-2.xml"])
         self.assertEqual(ss.out_paths("/o/x.xml", 1), ["/o/x.xml"])
+
+
+class Marking(unittest.TestCase):
+    metas = {A: vid(A), R: wav(R, 30)}
+
+    def note(self, root, name="camA.mov"):
+        return [c for c in clipitems(root, "video") if c.findtext("name") == name][0].findtext("logginginfo/lognote")
+
+    def test_unsure_placement_is_marked(self):
+        groups, _ = run([row(A, R, 3.0, status="unsure")], self.metas, include_unsure=True)
+        self.assertIn("placed from an unsure row", self.note(parse(groups[0]["xml"])))
+        self.assertTrue(any("placed from an unsure row" in line for line in groups[0]["report"]))
+        groups, _ = run([row(A, R, 3.0)], self.metas)
+        self.assertNotIn("unsure", self.note(parse(groups[0]["xml"])))
+
+    def test_hand_audio_conflict_is_loud_and_hand_still_wins(self):
+        rows = [row(A, R, 3.0), row(A, R, 2.0, basis=("hand",))]
+        groups, _ = run(rows, self.metas, layout="full")
+        g = groups[0]
+        self.assertIsNone(g["error"])
+        self.assertEqual(len(g["conflicts"]), 1)
+        self.assertIn("hand row (offset 2.0 s) and audio row (offset 3.0 s)", g["conflicts"][0])
+        root = parse(g["xml"])
+        self.assertIn("CONFLICT", self.note(root))
+        self.assertEqual([c.findtext("start") for c in clipitems(root, "video")], ["48"])
+        self.assertTrue(any(line.lstrip().startswith("CONFLICT") for line in g["report"]))
+        # within the tolerance there is no conflict
+        groups, _ = run([row(A, R, 3.0), row(A, R, 3.02, basis=("hand",))], self.metas)
+        self.assertEqual(groups[0]["conflicts"], [])
+
+    def test_conflict_exits_1_but_writes_the_xml(self):
+        with tempfile.TemporaryDirectory() as d:
+            t, out = os.path.join(d, "s.json"), os.path.join(d, "o.xml")
+            st.dump(table(row(A, R, 3.0), row(A, R, 2.0, basis=("hand",))), t)
+            import media_probe
+            real = media_probe.probe
+            media_probe.probe = lambda p: self.metas[p]
+            try:
+                self.assertEqual(ss.main([t, out]), 1)
+            finally:
+                media_probe.probe = real
+            self.assertTrue(os.path.exists(out))
+
+    def test_probe_failure_gives_the_reason(self):
+        groups, _ = ss.plan(table(row(A, R, 3.0)), lambda p: probe_missing(p))
+        self.assertIn("cannot probe", groups[0]["error"])
+        self.assertTrue(groups[0]["error"].endswith("file not found"))
+        self.assertNotIn(A + ": " + A, groups[0]["error"])
+
+
+def probe_missing(path):
+    raise FileNotFoundError(path)
 
 
 class Cli(unittest.TestCase):
@@ -260,8 +314,8 @@ class WithMedia(unittest.TestCase):
             cam, rec = d / "camA.mov", d / "rec1.wav"
             ff = ["ffmpeg", "-v", "error", "-y"]
             subprocess.run(ff + ["-f", "lavfi", "-i", "testsrc2=size=160x90:rate=24", "-f", "lavfi", "-i",
-                                 "sine=frequency=440:sample_rate=48000", "-t", "3", "-c:v", "mpeg4", "-c:a", "pcm_s16le",
-                                 str(cam)], check=True)
+                                 "sine=frequency=440:sample_rate=48000", "-t", "3", "-c:v", "mpeg4",
+                                 "-c:a", "pcm_s16le", str(cam)], check=True)
             subprocess.run(ff + ["-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000:duration=5", "-ac", "2",
                                  str(rec)], check=True)
             t = d / "sync.json"
