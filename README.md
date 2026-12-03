@@ -19,6 +19,8 @@ in three parts:
    stringout builder, SRT to markers or captions, post-processors (links, speed, gain, a Resolve twin, re-pathing) and
    checkers (structure, comparison against real Premiere exports, bisecting a refused XML, a simulated audio mix, a
    frame-by-frame comparison against a reference render).
+   `scripts/audio_sync.py` proposes where takes sit on external recordings by audio cross-correlation (no numpy; it
+   says `unsure` or `none` rather than guess, and a person confirms; synthetic tests only so far).
 3. **An optional bridge** (`bridge/`): `prrun` runs ExtendScript in a running Premiere through a file inbox, with no
    network listener, so a script can import an XML and read every clip back. See `bridge/README.md`.
 

@@ -12,7 +12,8 @@ Files are keyed by their full path, never the basename. A row is (take, ref, bas
       "overlap_s": 240.0, "ref_channel": 0, "take_channel": 2, "note": ""}]}
 
 status: locked, unsure, rejected (note says why) or none. basis: a non-empty list of audio, hand, clock, seed.
-Measurement fields (score .. overlap_s, channels) are null when not measured, e.g. on hand rows.
+Measurement fields (score .. drift_ppm, channels, chunks) are null when not measured, e.g. on hand rows. audio_sync
+adds drift_ppm (offset change along the take, ppm) and chunks (per-probe t_s, offset_s, score, ncc).
 Audio sync proposes; a person confirms.
 """
 import argparse
@@ -24,9 +25,9 @@ import sys
 VERSION = 1
 STATUSES = ("locked", "unsure", "rejected", "none")
 BASES = ("audio", "hand", "clock", "seed")
-NUMBERS = ("score", "ncc", "second_ratio", "halves_ms", "overlap_s")
+NUMBERS = ("score", "ncc", "second_ratio", "halves_ms", "overlap_s", "drift_ppm")
 CHANNELS = ("ref_channel", "take_channel")
-FIELDS = ("take", "ref", "offset_s", "status", "basis") + NUMBERS + CHANNELS + ("note",)
+FIELDS = ("take", "ref", "offset_s", "status", "basis") + NUMBERS + CHANNELS + ("chunks", "note")
 
 
 def _num(v):
@@ -84,6 +85,10 @@ def validate(table):
             v = p.get(k)
             if v is not None and (not isinstance(v, int) or isinstance(v, bool) or v < 0):
                 raise ValueError("%s: %s must be a channel number or null" % (where, k))
+        ch = p.get("chunks")
+        if ch is not None and (not isinstance(ch, list) or not all(
+                isinstance(c, dict) and all(_num(v) for v in c.values()) for c in ch)):
+            raise ValueError("%s: chunks must be null or a list of {t_s, offset_s, score, ncc} numbers" % where)
         if not isinstance(p.get("note", ""), str):
             raise ValueError("%s: note must be text" % where)
         if p["status"] == "rejected" and not (p.get("note") or "").strip():

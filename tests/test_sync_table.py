@@ -67,6 +67,10 @@ class SyncTableTests(unittest.TestCase):
         self.bad(table(row(), row(offset=99.0)), "duplicate")
         self.bad(table(row(score="high")), "score")
         self.bad(table(row(ref_channel=-1)), "ref_channel")
+        self.bad(table(row(chunks=[{"t_s": 1.0, "offset_s": "x"}])), "chunks")
+        self.bad(table(row(chunks=5)), "chunks")
+        self.bad(table(row(drift_ppm=float("nan"))), "drift_ppm")
+        st.validate(table(row(drift_ppm=12.5, chunks=[{"t_s": 1.0, "offset_s": 2.0, "score": 30.0, "ncc": 0.4}])))
         bad = row()
         bad["extra"] = 1
         self.bad(table(bad), "unknown field")

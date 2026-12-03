@@ -163,3 +163,48 @@ Generic lessons from syncing lavs and recorders to cameras (observed, 2026); the
 - For multicam XML, stack every co-rolling angle and every recorder channel on its own track, all at frame 0 offset by
   their syncs; use lossless WAV ISOs, not the AAC in camera files. In Premiere, Create Multi-Camera Source Sequence
   with **Synchronize Point: In Points** so it doesn't re-sync by timecode (claimed, Premiere 2026).
+
+### Finding offsets: `scripts/audio_sync.py`
+
+`audio_sync.py --ref REC [REC ...] --take CLIP [CLIP ...] --out sync.json [--seed table.json] [--window 120] [--channel
+auto|N] [--band 150:3000]` writes an offset table (`scripts/sync_table.py`; `ref_t = take_t + offset_s`, negative
+allowed, files keyed by full path) with one row per take and recording. It proposes; a person confirms. A wrong `locked`
+is worse than no answer, so `unsure` and `none` are normal answers and every row keeps its numbers (score, ncc,
+second_ratio, halves_ms, drift_ppm, per-chunk offsets) so thresholds can be tuned. Exit 1 when any take has no `locked`
+row.
+
+What it does:
+
+- Decodes with ffmpeg to band-passed mono, using each file's loudest channel (channels are numbered across all audio
+  streams) and trying the next if nothing locks. Silent channels are skipped.
+- Searches every lag, negative ones included, block by block, at a coarse rate (2 kHz) on the loudest 20 s of the take.
+  The correlator is exact integer arithmetic on Python's C `decimal` (libmpdec multiplies huge numbers with an exact
+  FFT-class transform), checked against a brute-force dot product. It fails plainly if the C `decimal` is missing. A 10
+  minute take on a 60 minute stereo 48 kHz recording took about 16 s and 270 MB (one laptop, synthetic noise, 2026).
+- Checks the best peak with probes spread over the whole overlap (halves, or chunks of at most 5 minutes; the first
+  probe from the first half, the last from the last half), each at 16 kHz within 0.25 s of the coarse offset.
+- `locked` needs all of: peak score at least 10 (robust sigmas, median and MAD of the correlation over the searched
+  lags), best peak at least 1.5 times the next distinct peak, every chunk confirming (score and normalized correlation
+  at least 0.1), and chunk offsets within 10 ms of each other. Anything with a real peak that fails a check is `unsure`;
+  no peak is `none`.
+- Drift is reported, never corrected: `drift_ppm` is the slope of the chunk offsets along the take. A clock 100 ppm off
+  moves a 4 minute take by 24 ms end to end, so it comes back `unsure` with the disagreement in the note. Nothing is
+  time-stretched.
+- A seed (a table row, matching BWF `time_reference` / iXML timestamps or embedded timecode converted to real seconds,
+  or creation times) only narrows the search to the seed plus or minus `--window`. If the window does not lock, the full
+  search runs and the note says so.
+- Across a run it rejects locks that cannot all be true: two recordings with a known relative offset (a seed row) must
+  agree for one take; one take locked into two recordings from one folder (one recorder, sequential files) more than 1 s
+  apart; two clips from one folder overlapping on one recording. Folders stand in for devices (`--same-device none`
+  turns it off).
+- Refuses online-only cloud files (macOS dataless flag) with a plain note instead of hanging.
+
+How it fails:
+
+- Loud shared events still look like a sync on short takes; the chunk probes and the checks above catch most, not all.
+  Long takes are safer than short ones; a take under about 16 s has only two short probes.
+- Distant mics read 0.1-0.4 s late from sound travel; the delay is in `offset_s` as measured. A phone file's audio can
+  sit up to about 140 ms off its own picture: use an editor's hand sync for picture and let audio confirm.
+- Only waveform correlation: very distant or reverberant mics, wind, or music that repeats can give `unsure`.
+  Onset-envelope matching is not implemented.
+- Tested on synthetic noise only (2026). The thresholds, the coarse rate and the band are not validated on real rooms.

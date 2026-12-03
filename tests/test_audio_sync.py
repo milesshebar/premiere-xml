@@ -1,5 +1,8 @@
 """audio_sync: correlator, decoding and the offset finder, on short synthetic audio. ffmpeg tests skip without it."""
 import array
+import contextlib
+import io
+import json
 import os
 import random
 import shutil
@@ -15,9 +18,10 @@ SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import audio_sync as A  # noqa: E402
+import sync_table  # noqa: E402
 
 HAVE_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
-FILE_SR = 8000
+FILE_SR = 4000
 
 
 def noise(seconds, seed, sr=FILE_SR, amp=12):
@@ -30,6 +34,13 @@ def noise(seconds, seed, sr=FILE_SR, amp=12):
         g = amp * (rng.random() ** 2 * 2 + 0.2) if rng.random() > 0.15 else 0
         out[i:i + step] = array.array("h", [int((b - 128) * g) for b in raw[i:i + step]])
     return out
+
+
+def read_wav(path):
+    with wave.open(str(path), "rb") as w:
+        out = array.array("h")
+        out.frombytes(w.readframes(w.getnframes()))
+        return out
 
 
 def write_wav(path, channels, sr=FILE_SR):
@@ -137,6 +148,240 @@ class TestFfmpeg(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"_decimal": None}):
             with self.assertRaisesRegex(A.SyncError, "libmpdec"):
                 A.require_decimal()
+
+
+def fast(**kw):
+    """Cheap rates for tests: files at 4 kHz, search at 1 kHz."""
+    return A.Opts(coarse_sr=1000, refine_sr=FILE_SR, band=(100, 1400), quiet=True, **kw)
+
+
+def mix(parts, n):
+    """Sum of (start_sample, gain, array) parts into n samples."""
+    out = [0] * n
+    for start, gain, arr in parts:
+        for i in range(max(0, -start), min(len(arr), n - start)):
+            out[start + i] += int(arr[i] * gain)
+    return array.array("h", [max(-32768, min(32767, v)) for v in out])
+
+
+@unittest.skipUnless(HAVE_FFMPEG, "needs ffmpeg")
+class TestFinder(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        d = cls.d = Path(cls.tmp.name)
+        sr = FILE_SR
+        cls.room = noise(80, 11)                              # what the recorder hears
+        write_wav(d / "rec1.wav", [cls.room])
+
+        def take(name, start_s, secs, gain=0.5, mic=21, delay=0.0, echo=0.0):
+            n = int(secs * sr)
+            at = round(start_s * sr)
+            seg = array.array("h", cls.room[max(0, at):max(0, at) + n])
+            parts = [(max(0, -at), gain, seg)]
+            if delay:
+                parts = [(p[0] + round(delay * sr), p[1], p[2]) for p in parts]
+            if echo:
+                parts.append((parts[0][0] + int(0.06 * sr), echo, seg))
+            parts.append((0, 1.0, noise(secs, mic, amp=6)))
+            write_wav(d / name, [mix(parts, n)])
+            return str(d / name)
+
+        cls.paths = {
+            "plain": take("a.wav", 30.1235, 30),
+            "early": take("b.wav", -5.0, 30, mic=22),          # starts 5 s before the recording
+            "distant": take("c.wav", 41.0, 30, gain=0.25, mic=23, delay=0.2, echo=0.1),
+            "unrelated": str(d / "u.wav"),
+        }
+        write_wav(d / "u.wav", [noise(30, 99)])
+        four = d / "quad.wav"
+        quiet = array.array("h", [0]) * (30 * sr)
+        mono = array.array("h", read_wav(take("tmp.wav", 12.0, 30, mic=24)))
+        write_wav(four, [quiet, quiet, mono, quiet])
+        cls.paths["ch3"] = str(four)
+        cls.table = A.run([str(d / "rec1.wav")], list(cls.paths.values()), None, fast(same_device="none"))
+        cls.rows = {k: sync_table.pairs_for(cls.table, take=v)[0] for k, v in cls.paths.items()}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_exact_offsets_within_1ms_including_before_the_recording(self):
+        self.assertEqual(self.rows["plain"]["status"], "locked", self.rows["plain"])
+        self.assertAlmostEqual(self.rows["plain"]["offset_s"], 30.1235, delta=0.001)
+        self.assertEqual(self.rows["early"]["status"], "locked", self.rows["early"])
+        self.assertAlmostEqual(self.rows["early"]["offset_s"], -5.0, delta=0.001)
+
+    def test_noisy_echoey_delayed_distant_mic_locks_and_reports_the_delay(self):
+        r = self.rows["distant"]
+        self.assertEqual(r["status"], "locked", r)
+        self.assertAlmostEqual(r["offset_s"], 41.0 - 0.2, delta=0.001)    # the 0.2 s sound delay is kept, not fixed
+
+    def test_unrelated_take_is_none_and_stats_are_still_written(self):
+        r = self.rows["unrelated"]
+        self.assertEqual(r["status"], "none", r)
+        self.assertIsNone(r["offset_s"])
+        self.assertIsNotNone(r["score"])
+        self.assertTrue(r["note"])
+
+    def test_audio_on_channel_3_with_silent_first_channels(self):
+        r = self.rows["ch3"]
+        self.assertEqual(r["status"], "locked", r)
+        self.assertEqual(r["take_channel"], 2)
+        self.assertAlmostEqual(r["offset_s"], 12.0, delta=0.001)
+
+    def test_row_carries_the_measured_stats(self):
+        r = self.rows["plain"]
+        for k in ("score", "ncc", "second_ratio", "halves_ms", "overlap_s", "drift_ppm", "chunks"):
+            self.assertIsNotNone(r[k], k)
+        self.assertGreaterEqual(len(r["chunks"]), 2)
+        self.assertEqual(r["basis"], ["audio"])
+        sync_table.validate(self.table)
+
+    def test_wrong_seed_falls_back_to_the_full_search_and_says_so(self):
+        take, ref = self.paths["plain"], str(self.d / "rec1.wav")
+        wrong = {"version": 1, "pairs": [sync_table.new_pair(take, ref, 70.0, "unsure", ["clock"])]}
+        t = A.run([ref], [take], wrong, fast(window_s=5.0))
+        r = t["pairs"][0]
+        self.assertEqual(r["status"], "locked", r)
+        self.assertAlmostEqual(r["offset_s"], 30.1235, delta=0.001)
+        self.assertIn("full search used", r["note"])
+        right = {"version": 1, "pairs": [sync_table.new_pair(take, ref, 30.0, "unsure", ["clock"])]}
+        r = A.run([ref], [take], right, fast(window_s=5.0))["pairs"][0]
+        self.assertEqual(r["status"], "locked", r)
+        self.assertIn("narrowed", r["note"])
+
+    def test_same_device_clips_overlapping_on_one_recording_are_both_rejected(self):
+        sub = self.d / "camA"
+        sub.mkdir(exist_ok=True)
+        ref = str(self.d / "rec1.wav")
+        for name, at in (("1.wav", 10.0), ("2.wav", 30.0)):
+            n = 30 * FILE_SR
+            at_s = round(at * FILE_SR)
+            write_wav(sub / name, [array.array("h", [v // 2 for v in self.room[at_s:at_s + n]])])
+        t = A.run([ref], [str(sub / "1.wav"), str(sub / "2.wav")], None, fast())
+        self.assertEqual([p["status"] for p in t["pairs"]], ["rejected", "rejected"], t["pairs"])
+        self.assertIn("one device", t["pairs"][0]["note"])
+        t = A.run([ref], [str(sub / "1.wav"), str(sub / "2.wav")], None, fast(same_device="none"))
+        self.assertEqual([p["status"] for p in t["pairs"]], ["locked", "locked"])
+
+    def test_cli_exit_codes_and_refusals(self):
+        out = self.d / "out.json"
+        args = ["--ref", str(self.d / "rec1.wav"), "--out", str(out), "--coarse-sr", "1000",
+                "--refine-sr", str(FILE_SR), "--band", "100:1400"]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(A.main(args + ["--take", self.paths["plain"]]), 0)
+            self.assertEqual(A.main(args + ["--take", self.paths["plain"], self.paths["unrelated"]]), 1)
+        self.assertEqual(sync_table.load(str(out))["pairs"][0]["status"], "locked")
+        self.assertIn("a person confirms", err.getvalue())
+        with self.assertRaises(SystemExit) as cm:
+            with contextlib.redirect_stderr(err):
+                A.main(["--ref", str(self.d / "rec1.wav"), "--take", self.paths["plain"],
+                        "--out", self.paths["plain"]])
+        self.assertIn("same file", str(cm.exception))
+
+
+@unittest.skipUnless(HAVE_FFMPEG, "needs ffmpeg")
+class TestSequentialAndDrift(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.d = Path(self.tmp.name)
+
+    def test_same_loud_event_in_two_sequential_recordings_is_rejected(self):
+        sr = FILE_SR
+        event = noise(14, 5, amp=30)
+        rec1 = mix([(0, 1, noise(60, 6)), (40 * sr, 1, event)], 60 * sr)
+        rec2 = mix([(0, 1, noise(50, 7)), (20 * sr, 1, event)], 50 * sr)
+        (self.d / "rec").mkdir()
+        write_wav(self.d / "rec" / "rec1.wav", [rec1])
+        write_wav(self.d / "rec" / "rec2.wav", [rec2])
+        write_wav(self.d / "take.wav", [mix([(0, 0.5, event), (0, 1, noise(14, 8, amp=5))], 14 * sr)])
+        t = A.run([str(self.d / "rec" / "rec1.wav"), str(self.d / "rec" / "rec2.wav")],
+                  [str(self.d / "take.wav")], None, fast())
+        self.assertEqual([p["status"] for p in t["pairs"]], ["rejected", "rejected"], t["pairs"])
+        self.assertIn("sequential", t["pairs"][0]["note"])
+
+    def test_100_ppm_resample_is_flagged_by_chunk_disagreement(self):
+        sr = 4000
+        room = noise(250, 31, sr)
+        write_wav(self.d / "rec.wav", [room])
+        k = 1 + 100e-6                                     # the take's clock is 100 ppm off
+        n = 230 * sr
+        take = array.array("h", [room[int(i * k) + 5 * sr] // 2 for i in range(n)])
+        write_wav(self.d / "take.wav", [take])
+        r = A.run([str(self.d / "rec.wav")], [str(self.d / "take.wav")], None, fast())["pairs"][0]
+        self.assertNotEqual(r["status"], "locked", r)
+        self.assertIn("disagree", r["note"])
+        self.assertAlmostEqual(r["drift_ppm"], 100, delta=30)
+        self.assertGreater(r["halves_ms"], 10)
+
+
+class TestRunChecks(unittest.TestCase):
+    def test_known_relative_offset_between_two_refs_must_agree(self):
+        row = lambda ref, off: sync_table.new_pair("/m/t.mov", ref, off, "locked", ["audio"], note="")
+        a, b = row("/m/a.wav", 100.0), row("/m/b.wav", 95.0)
+        known = [sync_table.new_pair("/m/b.wav", "/m/a.wav", 5.0, "locked", ["hand"])]    # a_t = b_t + 5
+        A.check_run([a, b], {}, known, same_device="none")
+        self.assertEqual((a["status"], b["status"]), ("locked", "locked"))
+        a, b = row("/m/a.wav", 100.0), row("/m/b.wav", 90.0)
+        A.check_run([a, b], {}, known, same_device="none")
+        self.assertEqual((a["status"], b["status"]), ("rejected", "rejected"))
+        self.assertIn("known offset", a["note"])
+
+
+class TestRefusals(unittest.TestCase):
+    def test_online_only_files_are_rejected_with_a_plain_note_not_hung_on(self):
+        class Fake:
+            st_flags = A.SF_DATALESS
+
+        with mock.patch("audio_sync.os.stat", return_value=Fake()):
+            t = A.run(["/media/rec1.wav"], ["/media/camA.mov"], None, A.Opts(quiet=True))
+        r = t["pairs"][0]
+        self.assertEqual(r["status"], "rejected")
+        self.assertIn("online-only", r["note"])
+        sync_table.validate(t)
+
+
+class TestClocks(unittest.TestCase):
+    def test_riff_bext_ixml_and_rf64(self):
+        import struct
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        bext = bytearray(602)
+        bext[338:346] = struct.pack("<II", 48000 * 3600 & 0xFFFFFFFF, 48000 * 3600 >> 32)
+        ixml = b"<BWFXML><TIMESTAMP_SAMPLES_SINCE_MIDNIGHT_HI>0</TIMESTAMP_SAMPLES_SINCE_MIDNIGHT_HI>" \
+               b"<TIMESTAMP_SAMPLES_SINCE_MIDNIGHT_LO>96000</TIMESTAMP_SAMPLES_SINCE_MIDNIGHT_LO>" \
+               b"<TIMESTAMP_SAMPLE_RATE>48000</TIMESTAMP_SAMPLE_RATE></BWFXML>"
+        fmt = struct.pack("<HHIIHH", 1, 1, 48000, 96000, 2, 16)
+
+        def chunk(cid, body):
+            return cid + struct.pack("<I", len(body)) + body + (b"\0" if len(body) & 1 else b"")
+
+        def build(magic, extra=b"", data_size=None):
+            body = b"WAVE" + extra + chunk(b"fmt ", fmt) + chunk(b"bext", bytes(bext)) + chunk(b"iXML", ixml)
+            data = b"\0" * 8
+            body += b"data" + struct.pack("<I", len(data) if data_size is None else data_size) + data
+            return magic + struct.pack("<I", len(body)) + body
+
+        p1, p2, p3 = (os.path.join(tmp.name, n) for n in ("a.wav", "b.wav", "c.wav"))
+        open(p1, "wb").write(build(b"RIFF"))
+        ds64 = chunk(b"ds64", struct.pack("<QQQI", 0, 8, 4, 0))
+        open(p2, "wb").write(build(b"RF64", ds64, 0xFFFFFFFF))
+        open(p3, "wb").write(b"not a wav at all")
+        for p in (p1, p2):
+            meta = A.read_riff(p)
+            self.assertEqual((meta["sample_rate"], meta["time_reference"]), (48000, 48000 * 3600))
+            self.assertEqual(A._ixml_start(meta["ixml"], 48000), 2.0)
+        self.assertEqual(A.read_riff(p3), {})
+
+    def test_timecode_is_converted_to_real_seconds(self):
+        from fractions import Fraction as F
+        self.assertEqual(A.timecode_seconds("00:00:01:12", F(24)), 1.5)
+        self.assertAlmostEqual(A.timecode_seconds("01:00:00:00", F(30000, 1001)), 3603.6, places=3)
+        self.assertAlmostEqual(A.timecode_seconds("01:00:00;00", F(30000, 1001)), 3600.0, delta=0.01)
+        self.assertIsNone(A.timecode_seconds("garbage", F(24)))
 
 
 if __name__ == "__main__":

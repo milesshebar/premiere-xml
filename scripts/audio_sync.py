@@ -13,13 +13,21 @@ rest is the standard library.
 import array
 import decimal
 import itertools
+import json
 import math
 import os
 import re
+import struct
 import subprocess
 import sys
+import time
+import xml.etree.ElementTree as ET
+from fractions import Fraction
 from functools import lru_cache
-from operator import sub
+from operator import mul, sub
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sync_table  # noqa: E402
 
 # ---- Tunable constants: every threshold, rate and default in one place (CLI flags override where sensible) ----
 COARSE_SR = 2000           # Hz, whole-recording search rate (--coarse-sr)
@@ -42,6 +50,10 @@ SILENT_DB = -70.0          # channels below this are never tried
 MAX_CHANNEL_TRIES = 3      # channel pairs tried per (ref, take) when nothing locks
 BLOCK_LAGS = 1 << 19       # lags per correlation block: bounds memory
 Q_SD, Q_MAX = 28, 127      # samples are scaled to this standard deviation and clipped to +-Q_MAX before correlating
+COARSE_PROBES = 2          # loudest-first parts of the take tried against the whole recording when nothing shows
+REL_TOL_S = 0.1            # two refs with a known relative offset: a take's two locks must agree within this
+SAME_RECORDER_TOL_S = 1.0  # locks in two refs of one folder further apart than this are "sequential files"
+CLASH_TOL_S = 1.0          # clips of one folder overlapping more than this on one ref conflict
 SF_DATALESS = 0x40000000   # macOS st_flags: online-only (cloud) file, not on disk
 
 
@@ -176,6 +188,7 @@ def channel_levels(path, start_s=0.0, dur_s=None):
     return levels
 
 
+@lru_cache(maxsize=None)
 def loudest_channels(path, span_s=LEVEL_SPAN_S):
     """Channels worth trying, loudest first (silent ones left out)."""
     lv = channel_levels(path, dur_s=span_s)
@@ -304,15 +317,488 @@ def measure(ref, take, sr, guess_s=None, window_s=None, min_overlap_s=MIN_OVERLA
             "peaks": [(lag / sr, v) for v, lag in peaks], "lags": n_lags}
 
 
+# ---- clocks: BWF bext / iXML (RIFF, RF64, BW64), embedded timecode, creation time ----
+def read_riff(path):
+    """Small RIFF/RF64/BW64 walker (never reads the audio): {"sample_rate", "time_reference" (samples, from bext),
+    "ixml" (text or None)}. Keys are None when absent; {} when the file is not a RIFF/WAVE file."""
+    out = {"sample_rate": None, "time_reference": None, "ixml": None}
+    with open(path, "rb") as f:
+        head = f.read(12)
+        if len(head) < 12 or head[:4] not in (b"RIFF", b"RF64", b"BW64") or head[8:12] != b"WAVE":
+            return {}
+        size = os.fstat(f.fileno()).st_size
+        big = {}                                            # RF64 ds64: real sizes of chunks marked 0xFFFFFFFF
+        pos = 12
+        while pos + 8 <= size:
+            f.seek(pos)
+            cid, n = struct.unpack("<4sI", f.read(8))
+            if n == 0xFFFFFFFF:
+                n = big.get(cid, 0)
+            body = pos + 8
+            if cid == b"ds64":
+                d = f.read(min(n, 28))
+                if len(d) >= 28:
+                    riff_sz, data_sz, _cnt, table = struct.unpack("<QQQI", d[:28])
+                    big[b"data"] = data_sz
+                    for i in range(table):
+                        e = f.read(12)
+                        if len(e) == 12:
+                            big[e[:4]] = struct.unpack("<Q", e[4:])[0]
+            elif cid == b"fmt ":
+                d = f.read(min(n, 16))
+                if len(d) >= 8:
+                    out["sample_rate"] = struct.unpack("<I", d[4:8])[0]
+            elif cid == b"bext":
+                d = f.read(min(n, 346))
+                if len(d) >= 346:
+                    lo, hi = struct.unpack("<II", d[338:346])
+                    out["time_reference"] = (hi << 32) | lo
+            elif cid.lower() == b"ixml":
+                out["ixml"] = f.read(min(n, 1 << 20)).decode("utf-8", "replace").strip("\x00 \r\n\t")
+            pos = body + n + (n & 1)
+    return out
+
+
+def _ixml_start(ixml, rate):
+    """Seconds since midnight from iXML TIMESTAMP_* or BWF_TIME_REFERENCE_* tags, or None."""
+    try:
+        root = ET.fromstring(ixml)
+    except ET.ParseError:
+        return None
+
+    def num(tag):
+        e = root.find(".//" + tag)
+        return int(e.text) if e is not None and e.text and e.text.strip().isdigit() else None
+
+    for hi, lo in (("TIMESTAMP_SAMPLES_SINCE_MIDNIGHT_HI", "TIMESTAMP_SAMPLES_SINCE_MIDNIGHT_LO"),
+                   ("BWF_TIME_REFERENCE_HIGH", "BWF_TIME_REFERENCE_LOW")):
+        h, lw = num(hi), num(lo)
+        if lw is not None:
+            sr = num("TIMESTAMP_SAMPLE_RATE") or rate
+            if sr and ((h or 0) << 32 | lw) > 0:
+                return ((h or 0) << 32 | lw) / sr
+    return None
+
+
+def timecode_seconds(tc, rate):
+    """Real seconds since midnight of an HH:MM:SS:FF (or HH:MM:SS;FF drop-frame) timecode at frame rate `rate`
+    (a Fraction such as 30000/1001). Frames are counted, then divided by the true rate, so 29.97 timecode comes out
+    in real seconds, not in label seconds."""
+    m = re.fullmatch(r"(\d+):(\d+):(\d+)([:;.,])(\d+)", tc.strip())
+    if not m or not rate:
+        return None
+    h, mi, sec, sep, fr = int(m[1]), int(m[2]), int(m[3]), m[4], int(m[5])
+    nominal = round(rate)
+    frames = (h * 3600 + mi * 60 + sec) * nominal + fr
+    if sep in ";,":                                         # drop frame: 2 labels per minute (4 at 60), not every 10th
+        total_min = h * 60 + mi
+        frames -= (2 if nominal <= 30 else 4) * (total_min - total_min // 10)
+    return float(frames / rate)
+
+
+@lru_cache(maxsize=None)
+def clock_info(path):
+    """{"start": seconds since midnight on the file's own clock or None, "kind": "bwf"/"ixml"/"timecode",
+    "created": epoch seconds or None}."""
+    info = {"start": None, "kind": None, "created": None}
+    try:
+        riff = read_riff(path)
+    except OSError:
+        riff = {}
+    if riff.get("time_reference") and riff.get("sample_rate"):
+        info["start"], info["kind"] = riff["time_reference"] / riff["sample_rate"], "bwf"
+    elif riff.get("ixml"):
+        t = _ixml_start(riff["ixml"], riff.get("sample_rate"))
+        if t:
+            info["start"], info["kind"] = t, "ixml"
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                        "format_tags=creation_time,timecode:stream_tags=timecode:stream=codec_type,r_frame_rate",
+                        "-of", "json", path], capture_output=True, text=True)
+    try:
+        j = json.loads(r.stdout or "{}")
+    except ValueError:
+        j = {}
+    tags = j.get("format", {}).get("tags", {})
+    ct = tags.get("creation_time")
+    if ct:
+        try:
+            import datetime
+            info["created"] = datetime.datetime.fromisoformat(ct.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            pass
+    if info["start"] is None:
+        tc = tags.get("timecode") or next((s["tags"]["timecode"] for s in j.get("streams", [])
+                                           if s.get("tags", {}).get("timecode")), None)
+        rate = None
+        for s in j.get("streams", []):
+            if s.get("codec_type") == "video" and s.get("r_frame_rate", "0/0") not in ("0/0", "0"):
+                try:
+                    rate = Fraction(s["r_frame_rate"])
+                except (ValueError, ZeroDivisionError):
+                    pass
+                break
+        t = timecode_seconds(tc, rate) if tc and rate else None
+        if t is not None:
+            info["start"], info["kind"] = t, "timecode"
+    return info
+
+
+def seed_guesses(take, ref, seed_rows):
+    """[(offset_s, label)] best first: the seed table's row for this pair, then clocks (timecode / BWF), then
+    creation time. A seed only narrows the search."""
+    out = []
+    for p in seed_rows:
+        if p["take"] == take and p["ref"] == ref and p["status"] in ("locked", "unsure") and p["offset_s"] is not None:
+            out.append((p["offset_s"], "table"))
+    try:
+        ct, cr = clock_info(take), clock_info(ref)
+    except OSError:
+        return out
+    if ct["start"] is not None and cr["start"] is not None:
+        out.append((ct["start"] - cr["start"], "%s/%s clock" % (ct["kind"], cr["kind"])))
+    if ct["created"] is not None and cr["created"] is not None:
+        out.append((ct["created"] - cr["created"], "creation time"))
+    return out
+
+
+# ---- finding one pair ----
+class Opts:
+    """Run settings; defaults are the module constants (so tests and callers can override one at a time)."""
+    def __init__(self, **kw):
+        self.__dict__.update(
+            coarse_sr=COARSE_SR, refine_sr=REFINE_SR, band=BAND, min_score=MIN_SCORE, min_second_ratio=MIN_SECOND_RATIO,
+            max_halves_ms=MAX_HALVES_MS, min_ncc=MIN_NCC, chunk_s=CHUNK_S, probe_s=PROBE_S,
+            coarse_probe_s=COARSE_PROBE_S, min_overlap_s=MIN_OVERLAP_S, refine_window_s=REFINE_WINDOW_S,
+            window_s=SEED_WINDOW_S, take_channel=None, ref_channel=None, same_device="folder", quiet=False)
+        for k in kw:
+            if k not in self.__dict__:
+                raise TypeError("unknown option %s" % k)
+        self.__dict__.update(kw)
+
+
+def _log(opt, msg):
+    if not opt.quiet:
+        print(msg, file=sys.stderr, flush=True)
+
+
+def _energy(samples, sr):
+    """Energy of each whole second."""
+    return [sum(map(mul, s, s)) for s in (samples[i:i + sr] for i in range(0, len(samples) - sr + 1, sr))]
+
+
+def _loudest_window(bins, lo, hi, n, skip=()):
+    """Start second of the n-second window with the most energy inside [lo, hi), avoiding `skip` seconds."""
+    if hi - lo <= n:
+        return lo
+    best, best_i = -1.0, lo
+    for i in range(lo, hi - n + 1):
+        e = sum(bins[i + j] for j in range(n) if (i + j) not in skip) if skip else sum(bins[i:i + n])
+        if e > best:
+            best, best_i = e, i
+    return best_i
+
+
+def _median(v):
+    v = sorted(v)
+    return v[len(v) // 2] if len(v) % 2 else (v[len(v) // 2 - 1] + v[len(v) // 2]) / 2
+
+
+def _blank(note):
+    return {"status": "none", "offset_s": None, "score": None, "ncc": None, "second_ratio": None, "halves_ms": None,
+            "overlap_s": None, "drift_ppm": None, "chunks": None, "note": note}
+
+
+def _verify(opt, ref_path, ref_ch, take_path, take_ch, off, tbins, take_dur, ref_dur):
+    """Check a coarse offset with probes spread over the whole overlap, at the refine rate. Returns
+    (chunks, overlap_s, problems)."""
+    a, b = max(0.0, -off), min(take_dur, ref_dur - off)
+    overlap = b - a
+    if overlap < opt.min_overlap_s:
+        return [], max(0.0, overlap), ["overlap %.1f s is shorter than %.1f s" % (max(0.0, overlap), opt.min_overlap_s)]
+    n = max(2, math.ceil(overlap / opt.chunk_s))
+    L = overlap / n
+    chunks, problems = [], []
+    w = opt.refine_window_s
+    for i in range(n):
+        c0, c1 = a + i * L, a + (i + 1) * L
+        p = max(1, int(min(opt.probe_s, c1 - c0)))
+        # The first chunk's probe is taken from its first half and the last chunk's from its last half, so the
+        # probes are far apart and drift shows.
+        r0, r1 = c0, c1
+        if n > 1 and i == 0:
+            r1 = c0 + (c1 - c0) / 2
+        elif n > 1 and i == n - 1:
+            r0 = c0 + (c1 - c0) / 2
+        lo, hi = math.ceil(r0), min(len(tbins), math.floor(r1))
+        if hi - lo < p:
+            lo, hi = math.ceil(c0), min(len(tbins), math.floor(c1))
+            t0 = float(_loudest_window(tbins, lo, hi, p)) if (hi - lo >= p and n == 1) else (
+                c1 - p if i == n - 1 and n > 1 else c0)
+        else:
+            t0 = float(_loudest_window(tbins, lo, hi, p))
+        probe = decode(take_path, opt.refine_sr, take_ch, t0, p, opt.band)
+        rs = max(0.0, t0 + off - w - 0.1)
+        seg = decode(ref_path, opt.refine_sr, ref_ch, rs, t0 + off + p + w + 0.1 - rs, opt.band)
+        m = measure(seg, probe, opt.refine_sr, guess_s=t0 + off - rs, window_s=w, min_overlap_s=0.8 * p)
+        if m["offset_s"] is None:
+            problems.append("chunk %d/%d has no overlap to measure" % (i + 1, n))
+            continue
+        chunks.append({"t_s": round(t0 + p / 2, 3), "offset_s": round(rs + m["offset_s"] - t0, 6),
+                       "score": round(m["score"], 1), "ncc": round(m["ncc"], 3)})
+        if m["score"] < opt.min_score or m["ncc"] < opt.min_ncc:
+            problems.append("chunk %d/%d (take %.0f s) does not confirm: score %.1f, ncc %.2f"
+                            % (i + 1, n, t0, m["score"], m["ncc"]))
+    return chunks, overlap, problems
+
+
+def _judge(opt, coarse, off, chunks, overlap, problems):
+    """Row stats and status from a coarse result and its chunk checks."""
+    row = _blank("")
+    row.update(score=round(coarse["score"], 1), ncc=round(coarse["ncc"], 3),
+               second_ratio=round(coarse["second_ratio"], 1), overlap_s=round(overlap, 1), chunks=chunks or None)
+    probs = list(problems)
+    if chunks:
+        offs = [c["offset_s"] for c in chunks]
+        row["offset_s"] = round(_median(offs), 4)
+        row["halves_ms"] = round((max(offs) - min(offs)) * 1000, 2)
+        row["ncc"] = min(c["ncc"] for c in chunks)
+        if len(chunks) > 1:
+            ts = [c["t_s"] for c in chunks]
+            tm, om = sum(ts) / len(ts), sum(offs) / len(offs)
+            den = sum((t - tm) ** 2 for t in ts)
+            row["drift_ppm"] = round(sum((t - tm) * (o - om) for t, o in zip(ts, offs)) / den * 1e6, 1) if den else 0.0
+        if row["halves_ms"] > opt.max_halves_ms:
+            probs.append("chunk offsets disagree by %.1f ms (limit %.0f); drift about %+.0f ppm"
+                         % (row["halves_ms"], opt.max_halves_ms, row["drift_ppm"] or 0))
+    else:
+        row["offset_s"] = round(off, 4)
+    if coarse["second_ratio"] < opt.min_second_ratio:
+        probs.append("second peak too close (ratio %.2f, need %.1f)" % (coarse["second_ratio"], opt.min_second_ratio))
+    row["status"] = "locked" if not probs and chunks else "unsure"
+    row["note"] = "; ".join(probs)
+    return row
+
+
+def _coarse_attempt(opt, ref_c, take_c, tbins, ref_path, ref_ch, take_path, take_ch, guess):
+    """One coarse search (guess = seed offset or None for every lag) plus verification of its best peak."""
+    sr = opt.coarse_sr
+    take_dur, ref_dur = len(take_c) / sr, len(ref_c) / sr
+    n = max(1, int(min(opt.coarse_probe_s, take_dur)))
+    used, best = set(), None
+    for _ in range(COARSE_PROBES):
+        ps = _loudest_window(tbins, 0, len(tbins), n, used)
+        if ps in used:
+            break
+        used.update(range(ps, ps + n))
+        probe = take_c[ps * sr:(ps + n) * sr]
+        m = measure(ref_c, probe, sr, None if guess is None else guess + ps,
+                    None if guess is None else opt.window_s, min(opt.min_overlap_s, n))
+        if m["offset_s"] is None:
+            continue
+        m["probe_start"] = ps
+        if best is None or m["score"] > best["score"]:
+            best = m
+        if m["score"] >= opt.min_score:
+            break
+    if best is None:
+        return _blank("no lag with %.0f s of overlap" % opt.min_overlap_s)
+    off = best["offset_s"] - best["probe_start"]
+    if best["score"] < opt.min_score:
+        row = _blank("no clear peak (score %.1f, need %.0f)" % (best["score"], opt.min_score))
+        row.update(score=round(best["score"], 1), ncc=round(best["ncc"], 3),
+                   second_ratio=round(best["second_ratio"], 1), overlap_s=round(best["overlap_s"], 1))
+        return row
+    chunks, overlap, problems = _verify(opt, ref_path, ref_ch, take_path, take_ch, off, tbins, take_dur, ref_dur)
+    return _judge(opt, best, off, chunks, overlap, problems)
+
+
+def find_offset(ref_path, take_path, opt, seed_rows=(), cache=None):
+    """Offset row fields (status, offset_s, stats, note, channels) for one take on one ref. Tries the loudest channel
+    of each file, then the next ones if nothing locks; tries seeds (table, clocks) first, then every lag."""
+    cache = {} if cache is None else cache
+    ref_chs = [opt.ref_channel] if opt.ref_channel is not None else loudest_channels(ref_path)
+    take_chs = [opt.take_channel] if opt.take_channel is not None else loudest_channels(take_path)
+    combos = [(r, t) for r, t in sorted(itertools.product(ref_chs, take_chs),
+                                        key=lambda rt: (ref_chs.index(rt[0]) + take_chs.index(rt[1]), rt))]
+    seeds = seed_guesses(take_path, ref_path, seed_rows)
+    best = None
+    for rc, tc in combos[:MAX_CHANNEL_TRIES]:
+        if (ref_path, rc) not in cache:
+            cache[(ref_path, rc)] = decode(ref_path, opt.coarse_sr, rc, band=opt.band)
+        ref_c = cache[(ref_path, rc)]
+        take_c = decode(take_path, opt.coarse_sr, tc, band=opt.band)
+        tbins = _energy(take_c, opt.coarse_sr)
+        if len(take_c) / opt.coarse_sr < opt.min_overlap_s:
+            row = _blank("take is shorter than %.0f s" % opt.min_overlap_s)
+        else:
+            row, tried = None, []
+            for guess, label in seeds:
+                r = _coarse_attempt(opt, ref_c, take_c, tbins, ref_path, rc, take_path, tc, guess)
+                if r["status"] == "locked":
+                    gap = abs(r["offset_s"] - guess)
+                    r["note"] = ("%s seed narrowed the search (seed %+.3f s from the audio offset)"
+                                 % (label, guess - r["offset_s"])) if gap else "%s seed narrowed the search" % label
+                    row = r
+                    break
+                tried.append(label)
+            if row is None:
+                row = _coarse_attempt(opt, ref_c, take_c, tbins, ref_path, rc, take_path, tc, None)
+                if tried:
+                    row["note"] = ("%s seed window did not lock; full search used. " % ", ".join(tried)
+                                   + row["note"]).strip()
+        row.update(ref_channel=rc, take_channel=tc, _take_dur=len(take_c) / opt.coarse_sr)
+        if best is None or (row["status"] == "locked") or (best["status"] != "locked" and
+                                                           (row["score"] or 0) > (best["score"] or 0)):
+            best = row
+        if row["status"] == "locked":
+            break
+    if best["status"] != "locked" and len(combos) > 1:
+        best["note"] = (best["note"] + " [channel pairs ref/take tried: %s]" % ", ".join(
+            "%d/%d" % c for c in combos[:MAX_CHANNEL_TRIES])).strip()
+    return best
+
+
+# ---- a whole run ----
+def _reject(row, why):
+    row["status"] = "rejected"
+    row["note"] = (row["note"] + "; " if row["note"] else "") + why
+
+
+def _locked(rows):
+    return [r for r in rows if r["status"] == "locked"]
+
+
+def check_run(rows, durations, seed_rows, same_device="folder"):
+    """Physical consistency across a run; rejects locks (in place) that cannot all be true.
+    1. Two refs with a known relative offset (seed table row take=B, ref=A) must agree: a take locked to both must
+       sit at the same place on each.
+    2. One recorder cannot be in two sequential recordings: with --same-device folder, refs in one folder are one
+       recorder, and a take locked into two of them at offsets more than SAME_RECORDER_TOL_S apart is rejected.
+    3. Two clips of one device cannot overlap: takes in one folder that lock onto the same ref overlapping by more
+       than CLASH_TOL_S conflict (both are rejected: a wrong lock is worse than none)."""
+    by_take, by_ref = {}, {}
+    for r in _locked(rows):
+        by_take.setdefault(r["take"], []).append(r)
+        by_ref.setdefault(r["ref"], []).append(r)
+    rel = {(p["take"], p["ref"]): p["offset_s"] for p in seed_rows
+           if p["status"] in ("locked", "unsure") and p["offset_s"] is not None}
+    for rs in by_take.values():
+        for x, y in itertools.permutations(rs, 2):
+            r = rel.get((y["ref"], x["ref"]))           # x.ref_t = y.ref_t + r
+            if r is not None and abs(x["offset_s"] - (y["offset_s"] + r)) > REL_TOL_S and x["status"] == "locked" \
+                    and y["status"] == "locked":
+                why = ("disagrees with the known offset between %s and %s by %.3f s"
+                       % (os.path.basename(x["ref"]), os.path.basename(y["ref"]),
+                          x["offset_s"] - (y["offset_s"] + r)))
+                _reject(x, why)
+                _reject(y, why)
+    if same_device == "folder":
+        for rs in by_take.values():
+            rs = _locked(rs)
+            for x, y in itertools.combinations(rs, 2):
+                if os.path.dirname(x["ref"]) == os.path.dirname(y["ref"]) and \
+                        abs(x["offset_s"] - y["offset_s"]) > SAME_RECORDER_TOL_S:
+                    why = ("locks into both %s and %s, which look like sequential recordings of one recorder "
+                           "(same folder); a take cannot be in both" % (os.path.basename(x["ref"]),
+                                                                       os.path.basename(y["ref"])))
+                    _reject(x, why)
+                    _reject(y, why)
+        for rs in by_ref.values():
+            rs = _locked(rs)
+            for x, y in itertools.combinations(rs, 2):
+                if x["take"] == y["take"] or os.path.dirname(x["take"]) != os.path.dirname(y["take"]):
+                    continue
+                lo = max(x["offset_s"], y["offset_s"])
+                hi = min(x["offset_s"] + durations.get(x["take"], 0), y["offset_s"] + durations.get(y["take"], 0))
+                if hi - lo > CLASH_TOL_S:
+                    for u, v in ((x, y), (y, x)):
+                        _reject(u, "overlaps %s by %.1f s on the recording, but both are clips of one device (same "
+                                   "folder)" % (os.path.basename(v["take"]), hi - lo))
+    return rows
+
+
+def run(refs, takes, seed=None, opt=None):
+    """Offset table (sync_table format) for every take on every ref. `seed` is a loaded table or None."""
+    require_decimal()
+    opt = opt or Opts()
+    refs, takes = [os.path.abspath(p) for p in refs], [os.path.abspath(p) for p in takes]
+    seed_rows = seed["pairs"] if seed else []
+    rows, durations, cache, k = [], {}, {}, 0
+    for take in takes:
+        for ref in refs:
+            k += 1
+            t0 = time.time()
+            try:
+                res = find_offset(ref, take, opt, seed_rows, cache)
+            except (SyncError, OSError) as e:
+                res = _blank(str(e))
+                res["status"] = "rejected"
+            durations[take] = res.pop("_take_dur", durations.get(take, 0.0))
+            fields = {k2: res.get(k2) for k2 in ("score", "ncc", "second_ratio", "halves_ms", "overlap_s",
+                                                 "drift_ppm", "chunks", "ref_channel", "take_channel", "note")}
+            rows.append(sync_table.new_pair(take, ref, res["offset_s"], res["status"], ["audio"], **fields))
+            _log(opt, "[%d/%d] %s on %s: %s%s (%.0f s)" % (
+                k, len(refs) * len(takes), os.path.basename(take), os.path.basename(ref), res["status"],
+                "" if res["offset_s"] is None else " %+.3f s" % res["offset_s"], time.time() - t0))
+    check_run(rows, durations, seed_rows, opt.same_device)
+    return {"version": sync_table.VERSION, "pairs": rows}
+
+
 def main(argv=None):
     import argparse
-    ap = argparse.ArgumentParser(description="Propose audio sync offsets between recordings and takes.")
-    ap.add_argument("--ref", nargs="+", required=True, help="recordings (the reference timeline)")
-    ap.add_argument("--take", nargs="+", required=True, help="clips to place on the recordings")
-    ap.add_argument("--out", required=True, help="offset table to write (JSON)")
-    ap.parse_args(argv)
-    sys.exit("audio_sync: the search pipeline is not built yet; the importable API is (xcorr, decode, measure)")
+    ap = argparse.ArgumentParser(
+        description="Propose where each take sits on each recording by audio cross-correlation. Writes an offset "
+                    "table (ref_t = take_t + offset_s). Audio sync proposes; a person confirms. Exit 1 if any take "
+                    "is not locked.")
+    ap.add_argument("--ref", nargs="+", required=True, metavar="REC", help="recordings (the reference timeline)")
+    ap.add_argument("--take", nargs="+", required=True, metavar="CLIP", help="clips to place on the recordings")
+    ap.add_argument("--out", required=True, help="offset table to write (JSON, scripts/sync_table.py format)")
+    ap.add_argument("--seed", help="offset table whose rows (or the files' clocks) narrow the search; a seed that "
+                                   "fails falls back to the full search and the row's note says so")
+    ap.add_argument("--window", type=float, default=SEED_WINDOW_S, help="seed window in seconds (default %(default)s)")
+    ap.add_argument("--channel", default="auto", help="take channel: auto (loudest first, then the next) or N, "
+                    "counted across all audio streams from 0")
+    ap.add_argument("--ref-channel", default="auto", help="same, for the recordings")
+    ap.add_argument("--band", default="%d:%d" % BAND, help="band-pass LO:HI Hz (default %(default)s)")
+    ap.add_argument("--coarse-sr", type=int, default=COARSE_SR, help="search rate in Hz (default %(default)s)")
+    ap.add_argument("--refine-sr", type=int, default=REFINE_SR, help="chunk check rate in Hz (default %(default)s)")
+    ap.add_argument("--min-score", type=float, default=MIN_SCORE, help="robust peak score to lock (default %(default)s)")
+    ap.add_argument("--min-second-ratio", type=float, default=MIN_SECOND_RATIO,
+                    help="best peak over second peak (default %(default)s)")
+    ap.add_argument("--max-halves-ms", type=float, default=MAX_HALVES_MS,
+                    help="chunk offsets must agree within this (default %(default)s)")
+    ap.add_argument("--min-ncc", type=float, default=MIN_NCC, help="normalized correlation floor (default %(default)s)")
+    ap.add_argument("--same-device", choices=("folder", "none"), default="folder",
+                    help="treat files in one folder as one device for the consistency checks (default folder)")
+    a = ap.parse_args(argv)
+    try:
+        lo, hi = (float(x) for x in a.band.split(":"))
+        chans = [None if c == "auto" else int(c) for c in (a.channel, a.ref_channel)]
+    except ValueError:
+        ap.error("--band is LO:HI in Hz; --channel and --ref-channel are auto or a number")
+    from fcp7_builder import refuse_overwrite
+    refuse_overwrite(a.ref + a.take + [a.seed], [a.out])
+    try:
+        require_decimal()
+        seed = sync_table.load(a.seed) if a.seed else None
+        opt = Opts(coarse_sr=a.coarse_sr, refine_sr=a.refine_sr, band=(lo, hi), min_score=a.min_score,
+                   min_second_ratio=a.min_second_ratio, max_halves_ms=a.max_halves_ms, min_ncc=a.min_ncc,
+                   window_s=a.window, take_channel=chans[0], ref_channel=chans[1], same_device=a.same_device)
+        table = run(a.ref, a.take, seed, opt)
+        sync_table.dump(table, a.out)
+    except (SyncError, ValueError, OSError) as e:
+        sys.exit("audio_sync: %s" % e)
+    unlocked = [t for t in dict.fromkeys(os.path.abspath(t) for t in a.take)
+                if not sync_table.pairs_for(table, take=t, status="locked")]
+    for st in sync_table.STATUSES:
+        n = len(sync_table.pairs_for(table, status=st))
+        if n:
+            print("%s: %d" % (st, n), file=sys.stderr)
+    for t in unlocked:
+        print("not locked: %s" % t, file=sys.stderr)
+    print("wrote %s; audio sync proposes, a person confirms" % a.out, file=sys.stderr)
+    return 1 if unlocked else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

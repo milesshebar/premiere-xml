@@ -65,7 +65,7 @@ After Effects `.mogrt` templates.
 |---|---|
 | Writing or parsing XML: element tree, child orders, `<file>` rules, pathurl, stills, markers, nests, reading Premiere exports | `references/structure.md` |
 | Frame rates, NTSC, pproTicks, mixed-rate clipitems, `-1` sentinels, timecode, DF, clock drift, rebasing onto trims | `references/timecode.md` |
-| Audio tracks and channel shapes, levels and the +15 dB cap, fades, links, the summed mix, camera channels, syncing recorders | `references/audio.md` |
+| Audio tracks and channel shapes, levels and the +15 dB cap, fades, links, the summed mix, camera channels, syncing recorders (and `audio_sync.py`) | `references/audio.md` |
 | Reframes (Basic Motion), rotation flags, opacity, HDR tone mapping, constant speed (Time Remap) | `references/motion-speed.md` |
 | Probing and the codec gate, repairs, timecode in transcodes, duplicate names, trimmed packages, frame-check hygiene | `references/media.md` |
 | Premiere refused or mangled an import; checking an XML; importing and reading back by script (`prrun`); after import | `references/import-verify.md` |
@@ -158,6 +158,15 @@ Post-process:
 - **`xmeml_fold_gain.py IN GAINS.json OUT RESIDUAL.json`**: full gain into Audio Levels, the part over +15 dB listed.
 - **`xmeml_for_resolve.py IN OUT`**: the Resolve twin (NTSC media on a non-NTSC sequence); one-shot.
 - **`xmeml_repath.py IN OUT OLD=NEW ...`**: rewrite media path prefixes after a move, then list missing files.
+
+Sync:
+- **`audio_sync.py --ref REC... --take CLIP... --out sync.json`**: where each take sits on each recording, by audio
+  cross-correlation. It proposes and a person confirms: every row is `locked`, `unsure`, `rejected` or `none`, with its
+  measured stats, and exit 1 means some take has no `locked` row. Optional `--seed table.json`, `--window`, `--channel`,
+  `--band`. Synthetic tests only (2026); thresholds await real-material validation. Details: `references/audio.md`,
+  "External recorders and sync".
+- **`sync_table.py`** (import, plus `check TABLE.json`): the offset table the sync tools share (`load`, `dump`, `merge`,
+  `pairs_for`, `validate`). `ref_t = take_t + offset_s`, files keyed by full path.
 
 Check:
 - **`xmeml_check.py X.xml`**: run first, always. Missing media, clipitems out of range, duplicate definitions; exit 1.
