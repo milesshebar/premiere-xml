@@ -133,6 +133,60 @@ class TestFfmpeg(unittest.TestCase):
         lv = A.channel_levels(str(mk))
         self.assertGreater(lv[0], lv[1] + 40)
 
+    def test_one_pass_over_a_multi_stream_file(self):
+        """Large camera files interleave audio with picture: every ffmpeg call that reads a channel reads most of
+        the file, so levels and the coarse decode of all candidate channels must each be one call."""
+        import glob
+        import tempfile
+        n = 30 * FILE_SR
+        quiet = array.array("h", [0]) * n
+        loud = noise(30, 4)
+        ins = []
+        for i, ch in enumerate((quiet, quiet, loud, noise(30, 5))):
+            write_wav(self.d / ("s%d.wav" % i), [ch])
+            ins += ["-i", str(self.d / ("s%d.wav" % i))]
+        take = self.d / "four.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", *ins, "-map", "0:a", "-map", "1:a", "-map", "2:a", "-map",
+                        "3:a", "-c", "pcm_s16le", str(take)], check=True)
+        calls = []
+        real = subprocess.run
+
+        def spy(cmd, *a, **k):
+            if cmd and cmd[0] == "ffmpeg":
+                calls.append(cmd)
+            return real(cmd, *a, **k)
+
+        with mock.patch.object(A.subprocess, "run", spy):
+            lv = A.channel_levels(str(take))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(lv), 4)
+            self.assertTrue(lv[2] > -60 and lv[3] > -60 and lv[0] < -80, lv)
+            del calls[:]
+            got = A.decode_many(str(take), 1000, [3, 2, 0])
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(sorted(got), [0, 2, 3])
+            self.assertGreater(max(map(abs, got[2])), 50)
+            self.assertLess(max(map(abs, got[0])), 5)
+            for c in calls:
+                self.assertIn("-vn", c)
+                self.assertIn("-sn", c)
+            # a whole run: one levels pass and one coarse pass read the take; the chunk checks read a span only (-t)
+            ref = self.d / "ref_one_pass.wav"
+            write_wav(ref, [loud])
+            del calls[:]
+            before = set(glob.glob(os.path.join(tempfile.gettempdir(), "audio_sync_*")))
+            A.run([str(ref)], [str(take)], None, fast())
+            on_take = [c for c in calls if str(take) in c]
+            levels = [c for c in on_take if "-filter_complex" in c]
+            coarse = [c for c in on_take if any(x.endswith(".raw") for x in c)]
+            probes = [c for c in on_take if c not in levels and c not in coarse]
+            self.assertEqual((len(levels), len(coarse)), (1, 1), on_take)
+            self.assertGreaterEqual(len(probes), 2)
+            for c in probes:
+                self.assertIn("-t", c)
+                self.assertEqual(c.count("-map"), 1)
+            self.assertEqual(set(glob.glob(os.path.join(tempfile.gettempdir(), "audio_sync_*"))), before)
+
     def test_refuses_online_only_file(self):
         wav = self.d / "x.wav"
         write_wav(wav, [noise(1, 1)])

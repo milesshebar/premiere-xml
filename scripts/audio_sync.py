@@ -172,29 +172,35 @@ def _locate(path, channel):
 
 
 def channel_levels(path, start_s=0.0, dur_s=None):
-    """RMS level in dB (-inf when silent) of every channel, numbered 0.. across all audio streams in stream order."""
-    levels = []
-    for s, n in enumerate(_streams(path)):
-        cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-v", "info"]
-        if start_s:
-            cmd += ["-ss", repr(float(start_s))]
-        cmd += ["-i", path]
-        if dur_s is not None:
-            cmd += ["-t", repr(float(dur_s))]
-        cmd += ["-map", "0:a:%d" % s, "-af", "astats=metadata=0:reset=0", "-vn", "-f", "null", "-"]
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        got, ch = {}, None
-        for line in r.stderr.splitlines():
-            m = re.search(r"\] Channel: (\d+)", line)
-            if m:
-                ch = int(m.group(1)) - 1
-            elif "] Overall" in line:
-                ch = None
-            m = re.search(r"\] RMS level dB: (\S+)", line)
-            if m and ch is not None:
-                got[ch] = float(m.group(1))
-        levels += [got.get(c, float("-inf")) for c in range(n)]
-    return levels
+    """RMS level in dB (-inf when silent) of every channel, numbered 0.. across all audio streams in stream order.
+    One ffmpeg pass over the file measures every stream (large camera files interleave audio with picture, so each
+    extra pass reads most of the file again)."""
+    streams = _streams(path)
+    if not streams:
+        return []
+    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-v", "info"]
+    if start_s:
+        cmd += ["-ss", repr(float(start_s))]
+    if dur_s is not None:
+        cmd += ["-t", repr(float(dur_s))]
+    cmd += ["-i", path, "-filter_complex",
+            ";".join("[0:a:%d]astats=metadata=0:reset=0[o%d]" % (s, s) for s in range(len(streams)))]
+    for s in range(len(streams)):
+        cmd += ["-map", "[o%d]" % s, "-vn", "-dn", "-sn", "-f", "null", "-"]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    got, stream, ch = {}, None, None
+    for line in r.stderr.splitlines():
+        m = re.search(r"Parsed_astats_(\d+) @ \S+\] (.*)", line)     # the instance number is the stream's
+        if not m:
+            continue
+        stream, text = int(m.group(1)), m.group(2)
+        if text.startswith("Channel: "):
+            ch = int(text.split()[1]) - 1
+        elif text.startswith("Overall"):
+            ch = None
+        elif text.startswith("RMS level dB: ") and ch is not None:
+            got[(stream, ch)] = float(text.split()[-1])
+    return [got.get((s, c), float("-inf")) for s, n in enumerate(streams) for c in range(n)]
 
 
 @lru_cache(maxsize=None)
@@ -205,33 +211,105 @@ def loudest_channels(path, span_s=LEVEL_SPAN_S):
     return order or [0]
 
 
+def _output_args(channel_c, stream, sr, band):
+    """ffmpeg options for one mono band-passed s16le output of channel `channel_c` of audio stream `stream`."""
+    lo, hi = band
+    hi = min(hi, 0.45 * sr)
+    lo = min(lo, 0.5 * hi)
+    af = "pan=mono|c0=c%d,highpass=f=%g,lowpass=f=%g" % (channel_c, lo, hi)
+    return ["-map", "0:a:%d" % stream, "-vn", "-dn", "-sn", "-af", af, "-ar", str(int(sr)), "-ac", "1",
+            "-f", "s16le"]
+
+
+def _input_args(path, start_s, dur_s):
+    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error"]
+    if start_s:
+        cmd += ["-ss", repr(float(start_s))]                # input seeking: jump, don't read up to it
+    if dur_s is not None:
+        cmd += ["-t", repr(float(dur_s))]
+    return cmd + ["-i", path]
+
+
+def _from_bytes(raw):
+    out = array.array("h")
+    out.frombytes(raw[:len(raw) // 2 * 2])
+    if sys.byteorder == "big":
+        out.byteswap()
+    return out
+
+
 def decode(path, sr, channel=None, start_s=0.0, dur_s=None, band=BAND):
     """Mono signed 16-bit samples (array('h')) at `sr` Hz of one channel (global numbering; None = the loudest),
     from start_s for dur_s seconds (None = to the end), band-passed to band=(lo_hz, hi_hz). hi is clamped to 0.45 * sr.
-    Refuses an online-only (dataless) file."""
+    Reads only that span (input seeking) and skips picture. Refuses an online-only (dataless) file."""
     _check_local(path)
     if channel is None:
         channel = loudest_channels(path)[0]
     s, c = _locate(path, channel)
-    lo, hi = band
-    hi = min(hi, 0.45 * sr)
-    lo = min(lo, 0.5 * hi)
-    af = "pan=mono|c0=c%d,highpass=f=%g,lowpass=f=%g" % (c, lo, hi)
-    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error"]
-    if start_s:
-        cmd += ["-ss", repr(float(start_s))]
-    cmd += ["-i", path]
-    if dur_s is not None:
-        cmd += ["-t", repr(float(dur_s))]
-    cmd += ["-map", "0:a:%d" % s, "-af", af, "-ar", str(int(sr)), "-ac", "1", "-f", "s16le", "-"]
+    r = subprocess.run(_input_args(path, start_s, dur_s) + _output_args(c, s, sr, band) + ["-"], capture_output=True)
+    if r.returncode:
+        raise SyncError("ffmpeg could not decode %s: %s" % (path, r.stderr.decode("utf-8", "replace").strip()))
+    return _from_bytes(r.stdout)
+
+
+def decode_files(path, sr, channels, out_dir, start_s=0.0, dur_s=None, band=BAND):
+    """Decode several channels in ONE ffmpeg pass (a large camera file is read once, not once per channel), each to
+    its own raw s16le file in out_dir. Returns {channel: file path}."""
+    _check_local(path)
+    cmd = _input_args(path, start_s, dur_s)
+    files = {}
+    for ch in channels:
+        s, c = _locate(path, ch)
+        files[ch] = os.path.join(out_dir, "ch%d.raw" % ch)
+        cmd += _output_args(c, s, sr, band) + ["-y", files[ch]]
     r = subprocess.run(cmd, capture_output=True)
     if r.returncode:
         raise SyncError("ffmpeg could not decode %s: %s" % (path, r.stderr.decode("utf-8", "replace").strip()))
-    out = array.array("h")
-    out.frombytes(r.stdout[:len(r.stdout) // 2 * 2])
-    if sys.byteorder == "big":
-        out.byteswap()
-    return out
+    return files
+
+
+def decode_many(path, sr, channels, start_s=0.0, dur_s=None, band=BAND):
+    """{channel: array('h')} for several channels from one ffmpeg pass (see decode_files)."""
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="audio_sync_") as d:
+        files = decode_files(path, sr, channels, d, start_s, dur_s, band)
+        return {ch: _read_raw(f) for ch, f in files.items()}
+
+
+def _read_raw(path):
+    with open(path, "rb") as f:
+        return _from_bytes(f.read())
+
+
+class Coarse:
+    """The run's coarse decodes. Every file is decoded once, all the channels that may be tried in one ffmpeg pass,
+    into raw files in a temporary directory that close() always removes; a few arrays are kept in memory."""
+
+    def __init__(self, opt):
+        import tempfile
+        self.opt = opt
+        self.tmp = tempfile.TemporaryDirectory(prefix="audio_sync_")
+        self.files, self.mem, self.n = {}, {}, 0
+
+    def close(self):
+        self.tmp.cleanup()
+
+    def get(self, path, ch, wanted=()):
+        """Coarse samples of channel `ch`; the first touch of a file decodes `wanted` too, in the same pass."""
+        if (path, ch) not in self.files:
+            todo = [c for c in dict.fromkeys([ch, *wanted]) if (path, c) not in self.files]
+            self.n += 1
+            d = os.path.join(self.tmp.name, str(self.n))
+            os.mkdir(d)
+            for c, f in decode_files(path, self.opt.coarse_sr, todo, d, band=self.opt.band).items():
+                self.files[(path, c)] = f
+        if (path, ch) in self.mem:
+            self.mem[(path, ch)] = self.mem.pop((path, ch))          # most recently used last
+        else:
+            self.mem[(path, ch)] = _read_raw(self.files[(path, ch)])
+            while len(self.mem) > REF_CACHE_ENTRIES:
+                self.mem.pop(next(iter(self.mem)))
+        return self.mem[(path, ch)]
 
 
 # ---- coarse search ----
@@ -644,7 +722,12 @@ def _coarse_attempt(opt, ref_c, take_c, tbins, ref_path, ref_ch, take_path, take
 def find_offset(ref_path, take_path, opt, seed_rows=(), cache=None):
     """Offset row fields (status, offset_s, stats, note, channels) for one take on one ref. Tries the loudest channel
     of each file, then the next ones if nothing locks; tries seeds (table, clocks) first, then every lag."""
-    cache = {} if cache is None else cache
+    if cache is None:                                       # a standalone call owns its temporary files
+        cache = Coarse(opt)
+        try:
+            return find_offset(ref_path, take_path, opt, seed_rows, cache)
+        finally:
+            cache.close()
     ref_chs = [opt.ref_channel] if opt.ref_channel is not None else loudest_channels(ref_path)
     take_chs = [opt.take_channel] if opt.take_channel is not None else loudest_channels(take_path)
     combos = [(r, t) for r, t in sorted(itertools.product(ref_chs, take_chs),
@@ -652,12 +735,8 @@ def find_offset(ref_path, take_path, opt, seed_rows=(), cache=None):
     seeds = seed_guesses(take_path, ref_path, seed_rows)
     best = None
     for rc, tc in combos[:MAX_CHANNEL_TRIES]:
-        if (ref_path, rc) not in cache:
-            while len(cache) >= REF_CACHE_ENTRIES:
-                cache.pop(next(iter(cache)))               # oldest first
-            cache[(ref_path, rc)] = decode(ref_path, opt.coarse_sr, rc, band=opt.band)
-        ref_c = cache[(ref_path, rc)]
-        take_c = decode(take_path, opt.coarse_sr, tc, band=opt.band)
+        ref_c = cache.get(ref_path, rc, ref_chs[:MAX_CHANNEL_TRIES])
+        take_c = cache.get(take_path, tc, take_chs[:MAX_CHANNEL_TRIES])
         tbins = _energy(take_c, opt.coarse_sr)
         if len(take_c) / opt.coarse_sr < opt.min_overlap_s:
             row = _blank("take is shorter than %.0f s" % opt.min_overlap_s)
@@ -766,26 +845,29 @@ def run(refs, takes, seed=None, opt=None):
     opt = opt or Opts()
     refs, takes = [os.path.abspath(p) for p in refs], [os.path.abspath(p) for p in takes]
     seed_rows = seed["pairs"] if seed else []
-    rows, durations, cache, k = [], {}, {}, 0
-    for ref in refs:                          # refs outer: each recording is decoded once, not once per take
-        for take in takes:
-            k += 1
-            if os.path.realpath(take) == os.path.realpath(ref):
-                _log(opt, "[%d/%d] skipped: %s is both a take and a recording" % (k, len(refs) * len(takes), take))
-                continue
-            t0 = time.time()
-            try:
-                res = find_offset(ref, take, opt, seed_rows, cache)
-            except (SyncError, OSError) as e:
-                res = _blank(str(e))
-                res["status"] = "rejected"
-            durations[take] = res.pop("_take_dur", durations.get(take, 0.0))
-            fields = {k2: res.get(k2) for k2 in ("score", "ncc", "second_ratio", "halves_ms", "overlap_s",
-                                                 "drift_ppm", "chunks", "ref_channel", "take_channel", "note")}
-            rows.append(sync_table.new_pair(take, ref, res["offset_s"], res["status"], ["audio"], **fields))
-            _log(opt, "[%d/%d] %s on %s: %s%s (%.0f s)" % (
-                k, len(refs) * len(takes), os.path.basename(take), os.path.basename(ref), res["status"],
-                "" if res["offset_s"] is None else " %+.3f s" % res["offset_s"], time.time() - t0))
+    rows, durations, cache, k = [], {}, Coarse(opt), 0
+    try:
+        for ref in refs:                          # refs outer: each recording is decoded once, not once per take
+            for take in takes:
+                k += 1
+                if os.path.realpath(take) == os.path.realpath(ref):
+                    _log(opt, "[%d/%d] skipped: %s is both a take and a recording" % (k, len(refs) * len(takes), take))
+                    continue
+                t0 = time.time()
+                try:
+                    res = find_offset(ref, take, opt, seed_rows, cache)
+                except (SyncError, OSError) as e:
+                    res = _blank(str(e))
+                    res["status"] = "rejected"
+                durations[take] = res.pop("_take_dur", durations.get(take, 0.0))
+                fields = {k2: res.get(k2) for k2 in ("score", "ncc", "second_ratio", "halves_ms", "overlap_s",
+                                                     "drift_ppm", "chunks", "ref_channel", "take_channel", "note")}
+                rows.append(sync_table.new_pair(take, ref, res["offset_s"], res["status"], ["audio"], **fields))
+                _log(opt, "[%d/%d] %s on %s: %s%s (%.0f s)" % (
+                    k, len(refs) * len(takes), os.path.basename(take), os.path.basename(ref), res["status"],
+                    "" if res["offset_s"] is None else " %+.3f s" % res["offset_s"], time.time() - t0))
+    finally:
+        cache.close()                         # temporary decodes are always removed
     check_run(rows, durations, seed_rows, opt.devices, opt.same_device)
     order = {p: i for i, p in enumerate(dict.fromkeys(takes))}
     rank = {p: i for i, p in enumerate(dict.fromkeys(refs))}

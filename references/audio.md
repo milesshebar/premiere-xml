@@ -205,8 +205,11 @@ What it does:
   real shoots put several recorders and cameras in one folder. A take and a recording that are the same file are
   skipped.
 - Refuses online-only cloud files (macOS dataless flag) with a plain note instead of hanging. Run time grows as takes x
-  recordings x recording length (about 16 s for one 10 minute take on one 60 minute recording); a few recordings are
-  cached in memory.
+  recordings x recording length (about 16 s for one 10 minute take on one 60 minute recording); decoded audio is kept in
+  temporary files for the run (removed at the end). Large multi-stream camera files (tens of GB, 8 mono audio streams,
+  on an external drive) interleave audio with picture, so each ffmpeg call that reads a channel reads most of the file:
+  the tool reads each file in full twice (one pass measuring every channel, one pass decoding every channel it may try)
+  and the chunk checks then seek to a 10 s span and skip picture.
 
 How it fails:
 
