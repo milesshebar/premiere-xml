@@ -75,7 +75,8 @@ proxies, transcripts, Motion keyframes). Evidence words as in `structure.md`.
   - *xmeml:* the same formula on `start`/`in`, converted with the NTSC 1001/1000 factor; `pproTicksIn` is the source in
     when it agrees with `in` to within a frame. Timeline placement (`start`/`end`) is whole frames, so only the source
     in can be exact: two exports of the same sync can differ by up to a frame. `--tolerance` therefore defaults to one
-    frame of the coarsest sequence read for xmeml (0.01 s for a `.prproj`); a smaller value can split one sync in two. Skipped: a disabled clipitem or track, a Time Remap filter, a clipitem
+    frame of the coarsest sequence read for xmeml (0.01 s for a `.prproj`); a smaller value can split one sync in
+    two. Skipped: a disabled clipitem or track, a Time Remap filter, a clipitem
     whose in/out length differs from its timeline length (speed), and items with `start`/`end` -1. Premiere's FCP XML
     export SKIPS multicam items, so a sync built on a multicam has to be read from the `.prproj` or flattened first.
   - *Conflicts:* placements of one pair within `--tolerance` seconds are one placement. Each needs `--min-overlap`
