@@ -28,6 +28,9 @@ in three parts:
 3. **An optional bridge** (`bridge/`): `prrun` runs ExtendScript in a running Premiere through a file inbox, with no
    network listener, so a script can import an XML and read every clip back. See `bridge/README.md`.
 
+`scripts/xmeml_sync_check.py` measures whether recorder audio stacked under picture in an existing XML actually lines up
+(lag per window across the overlap; it says `unmeasurable` rather than pass when it cannot tell; a person confirms).
+
 It is also packaged as a [Claude Code](https://docs.anthropic.com/en/docs/claude-code) skill: `SKILL.md` is the
 agent-facing entry point and routes to the reference files.
 
