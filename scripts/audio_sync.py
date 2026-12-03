@@ -2,7 +2,8 @@
 """Propose audio sync offsets between recordings (refs) and takes, and say plainly when it is not sure.
 
 Audio sync proposes; a person confirms. A wrong "locked" is worse than no answer, so the thresholds below are
-conservative and `unsure` is a normal answer. They are untested on real material (synthetic tests only, 2026).
+conservative and `unsure` is a normal answer. They were set from a private validation set of real recordings
+(2026) and are not a guarantee.
 
 Sign convention (shared offset table, scripts/sync_table.py): ref_t = take_t + offset_s. offset_s is the reference time
 at which the take's first sample falls; negative means the take starts before the recording.
@@ -31,31 +32,36 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sync_table  # noqa: E402
 
 # ---- Tunable constants: every threshold, rate and default in one place (CLI flags override where sensible) ----
-COARSE_SR = 2000           # Hz, whole-recording search rate (--coarse-sr)
-REFINE_SR = 16000          # Hz, per-chunk refine rate (--refine-sr)
-BAND = (150, 3000)         # Hz, band-pass before correlating (--band LO:HI); coarse clamps HI to 0.45 * rate
-MIN_SCORE = 10.0           # robust sigmas: (peak - median) / (1.4826 * MAD) over the searched lags
-MIN_SECOND_RATIO = 1.5     # best peak ncc / next best distinct peak ncc
-MAX_HALVES_MS = 10.0       # chunk offsets (halves, or <= CHUNK_S chunks) must agree within this, max - min
-MIN_NCC = 0.1              # normalized correlation floor, every chunk
+# Evidence: a private validation set of real recordings (phone clips and pro cameras against lav and recorder files),
+# 2026. No false locks on that set. "Unchanged" means kept after being tested, not just assumed.
+COARSE_SR = 2000           # Hz, whole-recording search rate; a higher rate was tested and was worse
+REFINE_SR = 16000          # Hz, per-chunk check rate; finer than the 1 ms the table is good for
+BAND = (150, 3000)         # Hz, band-pass; speech band, not varied in validation. Coarse clamps HI to 0.45 * rate
+MIN_SCORE = 10.0           # coarse robust sigmas (peak - median) / (1.4826 * MAD); just above unrelated pairs
+CHUNK_MIN_SCORE = 6.0      # the same score in the narrow chunk window: just above chunks at wrong offsets
+MIN_SECOND_RATIO = 1.5     # best peak ncc / next distinct peak ncc; validated unchanged
+MAX_HALVES_MS = 40.0       # chunk offsets agree within this (about a frame): phone audio against a lav can
+#                            disagree by tens of ms between chunks, wrong locks by hundreds
+MIN_NCC = 0.06             # per-chunk normalized correlation floor: just above wrong-offset chunks; true phone-to-lav
+#                            chunks can be low
 CHUNK_S = 300.0            # longest chunk; the overlap is split in at least two (halves)
-PROBE_S = 10.0             # seconds of the loudest part of each chunk that is correlated at REFINE_SR
+PROBE_S = 10.0             # seconds of the loudest part of each chunk checked; longer probes were no better
 COARSE_PROBE_S = 20.0      # seconds of the loudest part of the take correlated against the whole recording
-MIN_OVERLAP_S = 8.0        # shorter overlaps are never proposed
-REFINE_WINDOW_S = 0.25     # chunk refine searches the coarse offset +- this many seconds (room for drift)
-SEED_WINDOW_S = 120.0      # clock/table seed narrows the search to seed +- this (--window)
-EXCLUDE_S = 0.05           # peaks closer than this are one peak
-NPEAKS = 6                 # coarse peaks kept
-LEVEL_SPAN_S = 900.0       # seconds of each file measured to pick its loudest channel
+MIN_OVERLAP_S = 8.0        # shorter overlaps are never proposed (two probes of 4 s are the least that can disagree)
+REFINE_WINDOW_S = 0.25     # chunk check searches the coarse offset +- this (room for drift and coarse error)
+SEED_WINDOW_S = 120.0      # clock/table seed narrows the search to seed +- this (--window): clocks sit seconds off
+EXCLUDE_S = 0.05           # peaks closer than this are one peak (an echo within 50 ms belongs to the main peak)
+NPEAKS = 6                 # coarse peaks kept (only the best is verified; the rest set the second-peak ratio)
+LEVEL_SPAN_S = 900.0       # seconds of each file measured to pick its loudest channel (bounds ffmpeg time)
 SILENT_DB = -70.0          # channels below this are never tried
-MAX_CHANNEL_TRIES = 3      # channel pairs tried per (ref, take) when nothing locks
-BLOCK_LAGS = 1 << 19       # lags per correlation block: bounds memory
-Q_SD, Q_MAX = 28, 127      # samples are scaled to this standard deviation and clipped to +-Q_MAX before correlating
+MAX_CHANNEL_TRIES = 3      # channel pairs tried per (ref, take) when nothing locks (bounds run time)
+BLOCK_LAGS = 1 << 19       # lags per correlation block: bounds memory (about 270 MB on a 60 minute recording)
+Q_SD, Q_MAX = 28, 127      # samples are scaled to this std and clipped to +-Q_MAX: small digit groups, fast multiply
 COARSE_PROBES = 2          # loudest-first parts of the take tried against the whole recording when nothing shows
 REL_TOL_S = 0.1            # two refs with a known relative offset: a take's two locks must agree within this
-SAME_RECORDER_TOL_S = 1.0  # locks in two refs of one folder further apart than this are "sequential files"
-CLASH_TOL_S = 1.0          # clips of one folder overlapping more than this on one ref conflict
-SEED_WIDE_FACTOR = 5      # a seeded lock's second peak is looked for within seed +- this many windows
+SAME_RECORDER_TOL_S = 1.0  # locks in two refs of one device further apart than this are "sequential files"
+CLASH_TOL_S = 1.0          # clips of one device overlapping more than this on one ref conflict
+SEED_WIDE_FACTOR = 5       # a seeded lock's second peak is looked for within seed +- this many windows
 REF_CACHE_ENTRIES = 3      # decoded coarse recordings kept in memory
 SF_DATALESS = 0x40000000   # macOS st_flags: online-only (cloud) file, not on disk
 
@@ -473,7 +479,8 @@ class Opts:
     """Run settings; defaults are the module constants (so tests and callers can override one at a time)."""
     def __init__(self, **kw):
         self.__dict__.update(
-            coarse_sr=COARSE_SR, refine_sr=REFINE_SR, band=BAND, min_score=MIN_SCORE, min_second_ratio=MIN_SECOND_RATIO,
+            coarse_sr=COARSE_SR, refine_sr=REFINE_SR, band=BAND, min_score=MIN_SCORE,
+            chunk_min_score=CHUNK_MIN_SCORE, min_second_ratio=MIN_SECOND_RATIO,
             max_halves_ms=MAX_HALVES_MS, min_ncc=MIN_NCC, chunk_s=CHUNK_S, probe_s=PROBE_S,
             coarse_probe_s=COARSE_PROBE_S, min_overlap_s=MIN_OVERLAP_S, refine_window_s=REFINE_WINDOW_S,
             window_s=SEED_WINDOW_S, take_channel=None, ref_channel=None, same_device="none", devices=(), quiet=False)
@@ -552,7 +559,7 @@ def _verify(opt, ref_path, ref_ch, take_path, take_ch, off, tbins, take_dur, ref
             continue
         chunks.append({"t_s": round(t0 + p / 2, 3), "offset_s": round(rs + m["offset_s"] - t0, 6),
                        "score": round(m["score"], 1), "ncc": round(m["ncc"], 3)})
-        if m["score"] < opt.min_score or m["ncc"] < opt.min_ncc:
+        if m["score"] < opt.chunk_min_score or m["ncc"] < opt.min_ncc:
             problems.append("chunk %d/%d (take %.0f s) does not confirm: score %.1f, ncc %.2f"
                             % (i + 1, n, t0, m["score"], m["ncc"]))
     return chunks, overlap, problems
@@ -760,8 +767,8 @@ def run(refs, takes, seed=None, opt=None):
     refs, takes = [os.path.abspath(p) for p in refs], [os.path.abspath(p) for p in takes]
     seed_rows = seed["pairs"] if seed else []
     rows, durations, cache, k = [], {}, {}, 0
-    for take in takes:
-        for ref in refs:
+    for ref in refs:                          # refs outer: each recording is decoded once, not once per take
+        for take in takes:
             k += 1
             if os.path.realpath(take) == os.path.realpath(ref):
                 _log(opt, "[%d/%d] skipped: %s is both a take and a recording" % (k, len(refs) * len(takes), take))
@@ -780,6 +787,9 @@ def run(refs, takes, seed=None, opt=None):
                 k, len(refs) * len(takes), os.path.basename(take), os.path.basename(ref), res["status"],
                 "" if res["offset_s"] is None else " %+.3f s" % res["offset_s"], time.time() - t0))
     check_run(rows, durations, seed_rows, opt.devices, opt.same_device)
+    order = {p: i for i, p in enumerate(dict.fromkeys(takes))}
+    rank = {p: i for i, p in enumerate(dict.fromkeys(refs))}
+    rows.sort(key=lambda r: (order[r["take"]], rank[r["ref"]]))          # output order: takes, then refs, as given
     return {"version": sync_table.VERSION, "pairs": rows}
 
 
@@ -803,6 +813,8 @@ def main(argv=None):
     ap.add_argument("--refine-sr", type=int, default=REFINE_SR, help="chunk check rate in Hz (default %(default)s)")
     ap.add_argument("--min-score", type=float, default=MIN_SCORE,
                     help="robust peak score to lock (default %(default)s)")
+    ap.add_argument("--chunk-min-score", type=float, default=CHUNK_MIN_SCORE,
+                    help="robust score each chunk check needs (default %(default)s)")
     ap.add_argument("--min-second-ratio", type=float, default=MIN_SECOND_RATIO,
                     help="best peak over second peak (default %(default)s)")
     ap.add_argument("--max-halves-ms", type=float, default=MAX_HALVES_MS,
@@ -830,6 +842,7 @@ def main(argv=None):
         require_decimal()
         seed = sync_table.load(a.seed) if a.seed else None
         opt = Opts(coarse_sr=a.coarse_sr, refine_sr=a.refine_sr, band=(lo, hi), min_score=a.min_score,
+                   chunk_min_score=a.chunk_min_score,
                    min_second_ratio=a.min_second_ratio, max_halves_ms=a.max_halves_ms, min_ncc=a.min_ncc,
                    window_s=a.window, take_channel=chans[0], ref_channel=chans[1], same_device=a.same_device,
                    devices=devices)

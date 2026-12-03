@@ -183,10 +183,12 @@ What it does:
   minute take on a 60 minute stereo 48 kHz recording took about 16 s and 270 MB (one laptop, synthetic noise, 2026).
 - Checks the best peak with probes spread over the whole overlap (halves, or chunks of at most 5 minutes; the first
   probe from the first half, the last from the last half), each at 16 kHz within 0.25 s of the coarse offset.
-- `locked` needs all of: peak score at least 10 (robust sigmas, median and MAD of the correlation over the searched
-  lags), best peak at least 1.5 times the next distinct peak, every chunk confirming (score and normalized correlation
-  at least 0.1), and chunk offsets within 10 ms of each other. Anything with a real peak that fails a check is `unsure`;
-  no peak is `none`.
+- `locked` needs all of: a coarse peak score of at least 10 (robust sigmas: median and MAD of the correlation over the
+  searched lags), best peak at least 1.5 times the next distinct peak, every chunk confirming (local score at least 6
+  inside the narrow window, normalized correlation at least 0.06), and chunk offsets within 40 ms of each other (about
+  one frame at 24-25 fps: the tool claims frame-level agreement, not 10 ms; phone audio against a lav can legitimately
+  disagree by tens of ms between chunks, wrong locks by hundreds). Anything with a real peak that fails a check is
+  `unsure`; no peak is `none`.
 - Drift is reported, never corrected: `drift_ppm` is the slope of the chunk offsets along the take. A clock 100 ppm off
   moves a 4 minute take by 24 ms end to end, so it comes back `unsure` with the disagreement in the note. Nothing is
   time-stretched.
@@ -211,7 +213,13 @@ How it fails:
 - Loud shared events still look like a sync on short takes; the chunk probes and the checks above catch most, not all.
   Long takes are safer than short ones; a take under about 16 s has only two short probes.
 - Distant mics read 0.1-0.4 s late from sound travel; the delay is in `offset_s` as measured. A phone file's audio can
-  sit up to about 140 ms off its own picture: use an editor's hand sync for picture and let audio confirm.
+  sit up to about 140 ms off its own picture, so an audio lock on a phone clip can differ from an editor's picture
+  sync by up to about 0.1 s. That is expected: hand sync stays authoritative for picture, audio confirms.
+- With these thresholds most phone-clip pairs still come back `unsure`. That is by design (a person confirms), not a
+  failure.
 - Only waveform correlation: very distant or reverberant mics, wind, or music that repeats can give `unsure`.
   Onset-envelope matching is not implemented.
-- Tested on synthetic noise only (2026). The thresholds, the coarse rate and the band are not validated on real rooms.
+- The thresholds were set from a private validation set of real recordings (phone clips and pro cameras against lav and
+  recorder files), 2026, with no false locks on that set. Coarse rate 2 kHz, second-peak ratio 1.5 and probe length 10 s
+  were tested and kept (4 kHz coarse was worse, 30 s probes no better); the 150:3000 Hz band was not varied. Other rooms
+  may differ: treat every `locked` as a proposal.

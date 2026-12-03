@@ -163,7 +163,7 @@ Sync:
 - **`audio_sync.py --ref REC... --take CLIP... --out sync.json`**: where each take sits on each recording, by audio
   cross-correlation. It proposes and a person confirms: every row is `locked`, `unsure`, `rejected` or `none`, with its
   measured stats, and exit 1 means some take has no `locked` row. Optional `--seed table.json`, `--window`, `--channel`,
-  `--band`. Synthetic tests only (2026); thresholds await real-material validation. Details: `references/audio.md`,
+  `--band`. Thresholds set from a private validation set of real recordings (2026). Details: `references/audio.md`,
   "External recorders and sync".
 - **`sync_table.py`** (import, plus `check TABLE.json`): the offset table the sync tools share (`load`, `dump`, `merge`,
   `pairs_for`, `validate`). `ref_t = take_t + offset_s`, files keyed by full path.

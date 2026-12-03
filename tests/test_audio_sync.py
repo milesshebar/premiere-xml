@@ -301,6 +301,23 @@ class TestFinder(unittest.TestCase):
         self.assertIn("narrowed", r["note"])
         self.assertLess(r["second_ratio"], 999)         # measured over seed +- 5 windows, not 0 competitors
 
+    def test_seeded_search_does_not_lock_a_weaker_peak_when_a_stronger_one_sits_outside_the_window(self):
+        sr = FILE_SR
+        take = self.paths["plain"]
+        at = round(30.1235 * sr)
+        seg = self.room[at:at + 30 * sr]
+        sub = self.d / "decoy"
+        sub.mkdir(exist_ok=True)
+        ref = str(sub / "rec_decoy.wav")
+        write_wav(ref, [mix([(0, 1, self.room), (70 * sr, 0.3, seg), (70 * sr, 1, noise(30, 77))], 100 * sr)])
+        # (a weak, noisy copy of the take's audio at 70 s)
+        seed = {"version": 1, "pairs": [sync_table.new_pair(take, ref, 70.0, "unsure", ["clock"])]}
+        r = A.run([ref], [take], seed, fast(window_s=10.0))["pairs"][0]
+        # inside the window only the weak copy is visible; the wider look sees the real peak at ~30 s and refuses it,
+        # so the lock comes from the full search instead
+        self.assertAlmostEqual(r["offset_s"], 30.1235, delta=0.001)
+        self.assertIn("full search used", r["note"])
+
     def test_cli_exit_codes_and_refusals(self):
         out = self.d / "out.json"
         args = ["--ref", str(self.d / "rec1.wav"), "--out", str(out), "--coarse-sr", "1000",
@@ -347,11 +364,16 @@ class TestSequentialAndDrift(unittest.TestCase):
         n = 230 * sr
         take = array.array("h", [room[int(i * k) + 5 * sr] // 2 for i in range(n)])
         write_wav(self.d / "take.wav", [take])
-        r = A.run([str(self.d / "rec.wav")], [str(self.d / "take.wav")], None, fast())["pairs"][0]
+        r = A.run([str(self.d / "rec.wav")], [str(self.d / "take.wav")], None,
+                  fast(max_halves_ms=10.0))["pairs"][0]
+        # The default limit is 40 ms (a frame), and this 230 s take drifts about 18 ms, so the test passes the
+        # old 10 ms limit explicitly instead of making the take 400 s long.
         self.assertNotEqual(r["status"], "locked", r)
         self.assertIn("disagree", r["note"])
         self.assertAlmostEqual(r["drift_ppm"], 100, delta=30)
         self.assertGreater(r["halves_ms"], 10)
+        default = A.run([str(self.d / "rec.wav")], [str(self.d / "take.wav")], None, fast())["pairs"][0]
+        self.assertAlmostEqual(default["drift_ppm"], 100, delta=30)           # drift is reported either way
 
 
 class TestRunChecks(unittest.TestCase):
