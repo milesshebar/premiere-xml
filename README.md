@@ -18,13 +18,15 @@ in three parts:
 2. **Python tools** (`scripts/`, standard library only, plus `ffmpeg`/`ffprobe`): a sequence builder, a codec gate, a
    stringout builder, SRT to markers or captions, post-processors (links, speed, gain, a Resolve twin, re-pathing) and
    checkers (structure, comparison against real Premiere exports, bisecting a refused XML, a simulated audio mix, a
-   frame-by-frame comparison against a reference render, and a measurement of whether stacked recorder audio lines up
-   with the picture's own audio).
+   frame-by-frame comparison against a reference render).
    `scripts/audio_sync.py` proposes where takes sit on external recordings by audio cross-correlation (no numpy; it says
    `unsure` or `none` rather than guess, and a person confirms; thresholds set from a private validation set of real
    recordings, 2026).
 3. **An optional bridge** (`bridge/`): `prrun` runs ExtendScript in a running Premiere through a file inbox, with no
    network listener, so a script can import an XML and read every clip back. See `bridge/README.md`.
+
+`scripts/xmeml_sync_check.py` measures whether recorder audio stacked under picture in an existing XML actually lines up
+(lag per window across the overlap; it says `unmeasurable` rather than pass when it cannot tell; a person confirms).
 
 It is also packaged as a [Claude Code](https://docs.anthropic.com/en/docs/claude-code) skill: `SKILL.md` is the
 agent-facing entry point and routes to the reference files.

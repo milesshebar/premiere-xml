@@ -65,9 +65,10 @@ After Effects `.mogrt` templates.
 |---|---|
 | Writing or parsing XML: element tree, child orders, `<file>` rules, pathurl, stills, markers, nests, reading Premiere exports | `references/structure.md` |
 | Frame rates, NTSC, pproTicks, mixed-rate clipitems, `-1` sentinels, timecode, DF, clock drift, rebasing onto trims | `references/timecode.md` |
-| Audio tracks and channel shapes, levels and the +15 dB cap, fades, links, the summed mix, camera channels, syncing recorders (and `audio_sync.py`), checking a sync | `references/audio.md` |
+| Audio tracks and channel shapes, levels and the +15 dB cap, fades, links, the summed mix, camera channels, syncing recorders (and `audio_sync.py`) | `references/audio.md` |
 | Reframes (Basic Motion), rotation flags, opacity, HDR tone mapping, constant speed (Time Remap) | `references/motion-speed.md` |
 | Probing and the codec gate, repairs, timecode in transcodes, duplicate names, trimmed packages, frame-check hygiene | `references/media.md` |
+| Checking whether recorder audio stacked under picture in an XML actually lines up (`xmeml_sync_check.py`) | `references/audio.md`, "Checking a sync inside an existing XML" |
 | Premiere refused or mangled an import; checking an XML; importing and reading back by script (`prrun`); after import | `references/import-verify.md` |
 | The same cut in DaVinci Resolve: what it reads differently, its scripting API, OTIO | `references/resolve.md` |
 | A CapCut project as the source: draft JSON, timing, transforms, speed, volume, titles | `references/capcut-to-xmeml.md` |
