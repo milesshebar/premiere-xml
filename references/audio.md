@@ -13,7 +13,7 @@ external recorders before it goes in. Evidence words as in `structure.md`.
 - Links: picture and sound as one clip
 - The summed mix
 - Camera channels and phone audio
-- External recorders and sync
+- External recorders and sync (and `sync_stack.py`, stacking from an offset table)
 
 ## Tracks, outputs and channel types
 
@@ -227,3 +227,40 @@ How it fails:
   recorder files), 2026, with no false locks on that set. Coarse rate 2 kHz, second-peak ratio 1.5 and probe length 10 s
   were tested and kept (4 kHz coarse was worse, 30 s probes no better); the 150:3000 Hz band was not varied. Other rooms
   may differ: treat every `locked` as a proposal.
+
+  recorder files), 2026, with no false locks on it. Coarse rate 2 kHz, second-peak ratio 1.5 and probe length 10 s were
+  tested and kept (4 kHz coarse was worse, 30 s probes no better); the 150:3000 Hz band was not varied. Other rooms may
+  differ: treat every `locked` as a proposal.
+
+### Stacking from an offset table: `scripts/sync_stack.py`
+
+`sync_stack.py sync.json OUT.xml [--layout multicam|full] [--include-unsure] [--name NAME] [--tolerance-ms N]` reads
+the table `sync_table.py` defines (`ref_t = take_t + offset_s`) and writes stacked sequences. Status: synthetic tests
+only (2026). **Premiere's import of the output, and Create Multi-Camera Source Sequence from it with Synchronize Point
+set to In Points, are unverified.** Audio sync proposes; a person confirms.
+
+- **Which rows count.** `locked` rows (and `unsure` with `--include-unsure`) whose basis has `audio` or `hand`.
+  `rejected`, `none` and clock- or seed-only rows are ignored: clocks are candidates, never proof. Files with no usable
+  row are listed as unplaced.
+- **Which row wins** for one pair of files: a locked `hand` row, then a locked `audio` row, then `unsure`. A lower row
+  that disagrees with the winner by more than the tolerance (default 50 ms) is reported, not used. Two rows of the same
+  class that disagree by more than the tolerance are a contradiction and refuse the group.
+- **Groups.** Files are nodes, usable rows are edges; each connected component is one overlap group and one sequence.
+  Positions are resolved from one anchor (the first path in sorted order). A cycle that does not close within the
+  tolerance refuses the group and names the pair; nothing is averaged. A group with no picture file is refused.
+- **Output.** One sequence per file (SKILL.md rule 1): with several groups the files are `OUT-1.xml`, `OUT-2.xml`,
+  numbered by group, so a refused group leaves a gap. Exit 1 if any group was refused; the others are still written.
+- **Tracks.** Angles on V1, V2, ... (earliest start first). Every recorder channel, then every camera scratch channel,
+  on its own audio track, each clipitem's `sourcetrack` set to its channel (the builder alone writes 1). Files of other
+  than 2 channels get `mono` clipitems; the track shape is the builder's, not Premiere's own, so the multi-channel
+  shapes are untested. No `<link>`, no `<multiclip>`, one full `<file>` per id.
+- **`--layout multicam`** (default): timeline zero is the latest start of any file in the group, each clip's source in
+  puts that instant at frame 0, the duration runs to the earliest end, and the common length is also capped by each
+  file's frame count. Angles must share timebase, NTSC flag and frame size; otherwise the group is refused and the odd
+  file is named. No overlap at all is refused (use `--layout full`).
+- **`--layout full`**: every file at its own start frame relative to the earliest, source in 0, full length. Mixed
+  rates and sizes are allowed here (the builder re-expresses the mixed rates); no fit scale is written, so a smaller
+  angle will not fill the frame.
+- **Accuracy is one frame, not a sample.** Starts and source ins round to the nearest frame at the sequence rate, for
+  recorders too (an audio-only file takes the sequence's rate). The sub-frame residual is in each picture clip's log
+  note and in the printed report. Distant-camera delay is not corrected; a hand offset is not refined with audio.
