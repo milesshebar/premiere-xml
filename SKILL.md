@@ -65,7 +65,7 @@ After Effects `.mogrt` templates.
 |---|---|
 | Writing or parsing XML: element tree, child orders, `<file>` rules, pathurl, stills, markers, nests, reading Premiere exports | `references/structure.md` |
 | Frame rates, NTSC, pproTicks, mixed-rate clipitems, `-1` sentinels, timecode, DF, clock drift, rebasing onto trims | `references/timecode.md` |
-| Audio tracks and channel shapes, levels and the +15 dB cap, fades, links, the summed mix, camera channels, syncing recorders (and `audio_sync.py`) | `references/audio.md` |
+| Audio tracks and channel shapes, levels and the +15 dB cap, fades, links, the summed mix, camera channels, syncing recorders (and `audio_sync.py`), checking a sync | `references/audio.md` |
 | Reframes (Basic Motion), rotation flags, opacity, HDR tone mapping, constant speed (Time Remap) | `references/motion-speed.md` |
 | Probing and the codec gate, repairs, timecode in transcodes, duplicate names, trimmed packages, frame-check hygiene | `references/media.md` |
 | Premiere refused or mangled an import; checking an XML; importing and reading back by script (`prrun`); after import | `references/import-verify.md` |
@@ -87,8 +87,8 @@ After Effects `.mogrt` templates.
 4. **Post-process** as needed, each writing a new file: `xmeml_link.py`, `premiere_canon.py`, `xmeml_fold_gain.py`,
    `xmeml_speed.py`, then `xmeml_for_resolve.py` for a Resolve twin.
 5. **Check** (`xmeml_check.py`; `xmeml_mix_check.py` if levels came from elsewhere; `xmeml_frame_check.py` against a
-   reference render), then **import and read back** in Premiere (`prrun` + `scripts/jsx/import_readback.jsx`) and, for
-   Resolve, `resolve_interop_check.py`.
+   reference render; `xmeml_sync_check.py` for stacked recorder audio), then **import and read back** in Premiere
+   (`prrun` + `scripts/jsx/import_readback.jsx`) and, for Resolve, `resolve_interop_check.py`.
 
 ## Captions and transcripts
 
@@ -175,6 +175,10 @@ Check:
 - **`xmeml_bisect.py X.xml OUTDIR`**: variants that each drop one feature, to find what Premiere refuses.
 - **`xmeml_mix_check.py X.xml`**: simulate the summed mix (levels, fades, speed): LUFS, true peak, stretches over a ceiling.
 - **`xmeml_frame_check.py REF.mov X.xml OUTDIR`**: redraw each visible clip from the XML and correlate with a reference render.
+- **`xmeml_sync_check.py X.xml [--windows 3] [--max-frames 1]`**: measure whether each picture clip and the recorder
+  audio stacked with it line up, in windows across the whole overlap. Lag is positive when the recorder plays LATER
+  than the picture's audio. Exit 1 on a fail; exit 3 when nothing failed but a pair was unmeasurable (never a pass).
+  Thresholds shared with `audio_sync.py`'s chunk check. Audio sync proposes; a person confirms.
 - **`prproj_seqlen.py P.prproj NAME`**: sequence length from a saved Premiere project.
 - **`resolve_interop_check.py X.xml OUT.json --project NAME`**: import into a scratch Resolve project (empties it), read
   every clip back, optional check render. Needs Resolve running.

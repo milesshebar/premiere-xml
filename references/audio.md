@@ -227,3 +227,37 @@ How it fails:
   recorder files), 2026, with no false locks on that set. Coarse rate 2 kHz, second-peak ratio 1.5 and probe length 10 s
   were tested and kept (4 kHz coarse was worse, 30 s probes no better); the 150:3000 Hz band was not varied. Other rooms
   may differ: treat every `locked` as a proposal.
+
+## Checking a sync inside an existing XML
+
+`scripts/xmeml_sync_check.py X.xml` measures whether recorder audio stacked under picture lines up (its own tests are
+synthetic, 2026; not checked in Premiere). Audio sync proposes and a person confirms.
+
+- **What it pairs.** Each video clipitem's own audio against every audio clipitem from a different file that overlaps it
+  in time. The source second each clip plays at a timeline second comes from `pproTicksIn` (or `in` at the clipitem's
+  own rate) plus the elapsed sequence time, so NTSC and mixed-rate clipitems follow `timecode.md`.
+  Time Remap clips, clips whose source length differs from their timeline length (a speed change with no filter) and
+  clip edges inside a transition (`-1` start or end) are reported unmeasurable, not guessed.
+- **Several windows, whole overlap.** `--windows N` (default 3) windows of `--window-s` seconds, one centred in each
+  of N equal slices of the overlap, correlated with the `audio_sync.py` correlator over +-`--search-s` seconds. A short
+  check near the head can look fine while the rest of the overlap is off.
+- **One sign.** Lag is positive when the recorder's sound plays LATER on the timeline than the same sound in the
+  picture's audio, so the recorder clip must move earlier by the lag. A recorder placed 2 frames late reads +2 frames.
+  The tool reports lag in milliseconds and in frames at the sequence rate.
+- **A distant camera reads late, and the tool does not correct it.** A camera several metres from the talker hears
+  everything 0.1-0.4 s after the recorder does, so such a pair reads negative by that much and fails. That is physics
+  and an editor's choice, not a sync error: read the number, do not trust the verdict blindly.
+- **Verdicts.** `pass`: every measured window within `--max-frames` (default 1 frame at the sequence rate) of zero.
+  `fail`: a window further off, or windows that disagree with each other by more than that (drift, a speed change or
+  one false peak). `unmeasurable`: missing media, no audio stream, silent audio, overlap under 2 s, a window without a
+  clear correlation peak, or half the windows or fewer measurable. Unmeasurable is never a pass.
+- **Window thresholds** are shared with `audio_sync.py`'s chunk check (`CHUNK_MIN_SCORE`, `MIN_NCC`,
+  `MIN_SECOND_RATIO`, imported, so they cannot drift apart). On synthetic fixtures a true match scores 140+ and
+  unrelated noise 4-5; other rooms may differ.
+- **Exit codes.** 1 if any pair fails; otherwise 3 if any pair is unmeasurable or no stacked pair was found (nothing
+  proven); otherwise 0. 2 is a usage error. An XML that is not readable, has no sequence or lacks a clip's start or end
+  stops with a plain message and status 1. A pass where only some windows measured says so ("pass (2/3 windows)").
+  `--json FILE` writes every pair and window.
+- **How it fails.** A recorder more than `--search-s` off reads unmeasurable, not wrong. Loud shared events (PA, music)
+  can hold a peak on unrelated audio; the multi-window agreement test catches most of that, not all. A phone camera's
+  audio can sit ~140 ms off its own picture, so a phone pair may fail by that much with a correct edit.
