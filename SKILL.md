@@ -73,6 +73,7 @@ After Effects `.mogrt` templates.
 | A CapCut project as the source: draft JSON, timing, transforms, speed, volume, titles | `references/capcut-to-xmeml.md` |
 | Transcripts and SRT: markers vs a captions track | `references/captions-srt.md` |
 | Reading a `.prproj` (sequence length, proxies, transcripts, Motion keyframes) | `references/prproj.md` |
+| Reading an editor's hand syncs (offsets between picture and sound files) out of a `.prproj` or xmeml | `references/prproj.md`, "Hand syncs" |
 | When something was learned, and which claims were superseded | `references/premiere-quirks.md` |
 
 ## Workflow
@@ -176,6 +177,12 @@ Check:
 - **`xmeml_mix_check.py X.xml`**: simulate the summed mix (levels, fades, speed): LUFS, true peak, stretches over a ceiling.
 - **`xmeml_frame_check.py REF.mov X.xml OUTDIR`**: redraw each visible clip from the XML and correlate with a reference render.
 - **`prproj_seqlen.py P.prproj NAME`**: sequence length from a saved Premiere project.
+- **`hand_sync.py P.prproj|X.xml --out sync.json [--sequence NAME] [--min-overlap 8] [--tolerance 0.01]`**: an editor's
+  hand syncs (picture and sound from different files placed together) as `hand` rows in the shared offset table.
+  **Rows are `locked` only from sequences you name with `--sequence`** (repeatable, globs like `"*sync*"`); without it
+  every row is `unsure`, because an ordinary edit (a music bed under a long clip) looks like a sync. Streams the project;
+  flattens nests and multicam angles; conflicting placements make one `unsure` row listing them; a shape it doesn't know
+  or a corrupt file is a plain error, exit 2. It proposes; a person confirms (synthetic tests only, 2026).
 - **`resolve_interop_check.py X.xml OUT.json --project NAME`**: import into a scratch Resolve project (empties it), read
   every clip back, optional check render. Needs Resolve running.
 - **`jsx/import_readback.jsx`, `jsx/read_motion.jsx`**: ExtendScript for `prrun` (this repo's `bridge/`, optional):
