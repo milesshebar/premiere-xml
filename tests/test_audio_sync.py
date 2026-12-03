@@ -174,8 +174,10 @@ class TestFfmpeg(unittest.TestCase):
             ref = self.d / "ref_one_pass.wav"
             write_wav(ref, [loud])
             del calls[:]
-            before = set(glob.glob(os.path.join(tempfile.gettempdir(), "audio_sync_*")))
-            A.run([str(ref)], [str(take)], None, fast())
+            root = self.d / "tmproot"                       # this test's own temp root: other runs cannot disturb it
+            root.mkdir()
+            with mock.patch.object(tempfile, "tempdir", str(root)):
+                A.run([str(ref)], [str(take)], None, fast())
             on_take = [c for c in calls if str(take) in c]
             levels = [c for c in on_take if "-filter_complex" in c]
             coarse = [c for c in on_take if any(x.endswith(".raw") for x in c)]
@@ -185,7 +187,49 @@ class TestFfmpeg(unittest.TestCase):
             for c in probes:
                 self.assertIn("-t", c)
                 self.assertEqual(c.count("-map"), 1)
-            self.assertEqual(set(glob.glob(os.path.join(tempfile.gettempdir(), "audio_sync_*"))), before)
+            self.assertEqual(glob.glob(os.path.join(str(root), "audio_sync_*")), [])
+
+    def test_raw_decodes_are_deleted_when_no_pair_needs_them(self):
+        wav = self.d / "x.wav"
+        write_wav(wav, [noise(2, 1)])
+        coarse = A.Coarse(fast())
+        try:
+            coarse.get(str(wav), 0)
+            raw = [os.path.join(dp, f) for dp, _, fs in os.walk(coarse.tmp.name) for f in fs]
+            self.assertEqual(len(raw), 1)
+            coarse.release(str(wav))
+            self.assertFalse(os.path.exists(raw[0]))
+            self.assertEqual(coarse.files, {})
+        finally:
+            coarse.close()
+        self.assertFalse(os.path.exists(coarse.tmp.name))
+
+    def test_sigterm_removes_the_temporary_decodes(self):
+        import glob
+        import signal
+        import time
+        root = self.d / "tmproot2"
+        root.mkdir()
+        ref, take = self.d / "r.wav", self.d / "t.wav"
+        write_wav(ref, [noise(60, 1)])
+        write_wav(take, [noise(30, 2)])
+        env = dict(os.environ, TMPDIR=str(root))
+        p = subprocess.Popen([sys.executable, str(SCRIPTS / "audio_sync.py"), "--ref", str(ref), "--take", str(take),
+                              "--out", str(self.d / "o.json"), "--coarse-sr", "1000", "--refine-sr", str(FILE_SR)],
+                             env=env, stderr=subprocess.PIPE)
+        try:
+            for _ in range(2000):                       # wait for the run's temp dir to exist
+                if glob.glob(os.path.join(str(root), "audio_sync_*")) or p.poll() is not None:
+                    break
+                time.sleep(0.005)
+            if p.poll() is None:
+                p.send_signal(signal.SIGTERM)
+            p.wait(timeout=60)
+        finally:
+            p.stderr.close()
+            if p.poll() is None:
+                p.kill()
+        self.assertEqual(glob.glob(os.path.join(str(root), "audio_sync_*")), [])
 
     def test_refuses_online_only_file(self):
         wav = self.d / "x.wav"

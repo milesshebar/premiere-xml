@@ -294,6 +294,15 @@ class Coarse:
     def close(self):
         self.tmp.cleanup()
 
+    def release(self, path):
+        """Forget a file whose last pair is done: delete its raw files now (about 14 MB per channel-hour)."""
+        for key in [k for k in self.files if k[0] == path]:
+            self.mem.pop(key, None)
+            try:
+                os.remove(self.files.pop(key))
+            except OSError:
+                pass
+
     def get(self, path, ch, wanted=()):
         """Coarse samples of channel `ch`; the first touch of a file decodes `wanted` too, in the same pass."""
         if (path, ch) not in self.files:
@@ -846,28 +855,38 @@ def run(refs, takes, seed=None, opt=None):
     refs, takes = [os.path.abspath(p) for p in refs], [os.path.abspath(p) for p in takes]
     seed_rows = seed["pairs"] if seed else []
     rows, durations, cache, k = [], {}, Coarse(opt), 0
+    left = {}
+    for t in takes:
+        left[t] = left.get(t, 0) + len(refs)
+    total = len(refs) * len(takes)
     try:
         for ref in refs:                          # refs outer: each recording is decoded once, not once per take
             for take in takes:
                 k += 1
-                if os.path.realpath(take) == os.path.realpath(ref):
-                    _log(opt, "[%d/%d] skipped: %s is both a take and a recording" % (k, len(refs) * len(takes), take))
-                    continue
-                t0 = time.time()
                 try:
-                    res = find_offset(ref, take, opt, seed_rows, cache)
-                except (SyncError, OSError) as e:
-                    res = _blank(str(e))
-                    res["status"] = "rejected"
-                durations[take] = res.pop("_take_dur", durations.get(take, 0.0))
-                fields = {k2: res.get(k2) for k2 in ("score", "ncc", "second_ratio", "halves_ms", "overlap_s",
-                                                     "drift_ppm", "chunks", "ref_channel", "take_channel", "note")}
-                rows.append(sync_table.new_pair(take, ref, res["offset_s"], res["status"], ["audio"], **fields))
-                _log(opt, "[%d/%d] %s on %s: %s%s (%.0f s)" % (
-                    k, len(refs) * len(takes), os.path.basename(take), os.path.basename(ref), res["status"],
-                    "" if res["offset_s"] is None else " %+.3f s" % res["offset_s"], time.time() - t0))
+                    if os.path.realpath(take) == os.path.realpath(ref):
+                        _log(opt, "[%d/%d] skipped: %s is both a take and a recording" % (k, total, take))
+                        continue
+                    t0 = time.time()
+                    try:
+                        res = find_offset(ref, take, opt, seed_rows, cache)
+                    except (SyncError, OSError) as e:
+                        res = _blank(str(e))
+                        res["status"] = "rejected"
+                    durations[take] = res.pop("_take_dur", durations.get(take, 0.0))
+                    fields = {k2: res.get(k2) for k2 in ("score", "ncc", "second_ratio", "halves_ms", "overlap_s",
+                                                         "drift_ppm", "chunks", "ref_channel", "take_channel", "note")}
+                    rows.append(sync_table.new_pair(take, ref, res["offset_s"], res["status"], ["audio"], **fields))
+                    _log(opt, "[%d/%d] %s on %s: %s%s (%.0f s)" % (
+                        k, total, os.path.basename(take), os.path.basename(ref), res["status"],
+                        "" if res["offset_s"] is None else " %+.3f s" % res["offset_s"], time.time() - t0))
+                finally:
+                    left[take] -= 1
+                    if not left[take]:
+                        cache.release(take)       # no remaining pair needs this take's decodes
+            cache.release(ref)
     finally:
-        cache.close()                         # temporary decodes are always removed
+        cache.close()                             # temporary decodes are always removed
     check_run(rows, durations, seed_rows, opt.devices, opt.same_device)
     order = {p: i for i, p in enumerate(dict.fromkeys(takes))}
     rank = {p: i for i, p in enumerate(dict.fromkeys(refs))}
@@ -920,6 +939,8 @@ def main(argv=None):
         ap.error("--band is LO:HI in Hz; --channel and --ref-channel are auto or a number; --device is NAME=GLOB")
     from fcp7_builder import refuse_overwrite
     refuse_overwrite(a.ref + a.take + [a.seed], [a.out])
+    import signal
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))      # so `finally` removes the temporary decodes
     try:
         require_decimal()
         seed = sync_table.load(a.seed) if a.seed else None
