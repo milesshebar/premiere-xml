@@ -5,7 +5,7 @@ and export frames without driving the GUI. It is the "import and read back" half
 (`../references/import-verify.md`). It is deliberately small (one Python client, one CEP panel, about 400 lines) and
 opens **no network port**.
 
-**Status:** works on macOS with Premiere Pro 2026 (26.x, CEP 12). It is how the import failures in
+**Status:** works on macOS with Premiere Pro 2026 (26.x, CEP 12) and 27.0. It is how the import failures in
 `../references/import-verify.md` were bisected (duplicate file definitions, audio-less file definitions,
 percent-encoded `&` in paths) and how generated XMLs are verified clip by clip (clips, links and levels read back,
 frames exported for comparison).

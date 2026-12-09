@@ -41,7 +41,7 @@ own exports and from importing generated files.
 ## Install
 
 Requirements: Python 3.9+ (tested on 3.14), `ffmpeg` and `ffprobe` on `PATH` for anything that reads media. The
-bridge needs macOS and Premiere Pro 2022 or later (tested on 26.x).
+bridge needs macOS and Premiere Pro 2022 or later (tested on 26.x and 27.0).
 
 As a Claude Code skill (the skill's paths assume this location):
 
